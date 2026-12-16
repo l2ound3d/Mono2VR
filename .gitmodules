@@ -1,0 +1,6 @@
+[submodule "third_party/nunif"]
+	path = third_party/nunif
+	url = https://github.com/nagadomi/nunif.git
+[submodule "third_party/ml-depth-pro-2"]
+	path = third_party/ml-depth-pro-2
+	url = https://github.com/apple-aiml-research/ml-depth-pro-2.git

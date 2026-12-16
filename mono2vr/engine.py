@@ -1,0 +1,294 @@
+"""Run a conversion. The mock backend stays on CPU. Everything else goes through iw3."""
+
+from __future__ import annotations
+
+import logging
+import mimetypes
+import sys
+from pathlib import Path
+
+from mono2vr.backends import get_backend
+from mono2vr.disparity import BaselineSettings, divergence_for_frame, focal_px_from_fov
+from mono2vr.job import Job, expand_inputs, resolve_job
+from mono2vr.mock_render import convert_mock
+from mono2vr.naming import make_output_name
+from mono2vr.paths import apply_local_env, local_root, project_root, work_dir
+from mono2vr.progress import make_tqdm
+
+logger = logging.getLogger("mono2vr")
+
+_MIME = {
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+    ".mkv": "video/x-matroska",
+    ".webm": "video/webm",
+    ".mov": "video/quicktime",
+    ".avi": "video/x-msvideo",
+    ".ts": "video/mp2t",
+    ".m2ts": "video/mp2t",
+    ".mpg": "video/mpeg",
+    ".mpeg": "video/mpeg",
+    ".wmv": "video/x-ms-wmv",
+}
+
+
+def convert(job: Job, progress=None, stop_event=None) -> list[Path]:
+    """Convert each input video. Returns the stereo files that were written."""
+    apply_local_env()
+    job = resolve_job(job)
+    files = expand_inputs(tuple(Path(item) for item in job.inputs))
+    job.output_dir = Path(job.output_dir)
+    job.output_dir.mkdir(parents=True, exist_ok=True)
+    _log_job(job)
+    if job.backend == "mock":
+        written: list[Path] = []
+        for video in files:
+            if stop_event is not None and stop_event.is_set():
+                logger.info("Stopped.")
+                break
+            output = convert_mock(job, video, progress=progress, stop_event=stop_event)
+            logger.info("Wrote %s", output)
+            written.append(output)
+        return written
+    return _convert_iw3(job, files, progress, stop_event)
+
+
+def _log_job(job: Job) -> None:
+    logger.info("Backend %s, %s mode, layout %s, method %s", job.backend, job.baseline_mode, job.layout, job.method)
+    if job.baseline_mode == "true":
+        logger.info(
+            "True baseline %.0f mm times %.2f, screen at %.2f m, comfort clamp %.1f%% of width",
+            job.baseline_m * 1000.0,
+            job.strength,
+            job.convergence,
+            job.max_disparity_fraction * 100.0,
+        )
+    else:
+        logger.info("Relative depth: divergence %.2f, convergence %.2f", job.strength, job.convergence)
+
+
+def _convert_iw3(job: Job, files: list[Path], progress, stop_event) -> list[Path]:
+    _ensure_nunif()
+    _register_mime()
+    try:
+        import mono2vr.depth_pro2  # noqa: F401  (registers DP2_* with iw3)
+        from iw3.depth_model_factory import create_depth_model
+        from iw3.utils import create_parser, iw3_main, set_state_args
+    except ImportError as exc:
+        raise RuntimeError(
+            "iw3 could not be imported. Run scripts/setup.ps1 so the nunif submodule, "
+            f"the CUDA build of PyTorch, and Depth Pro 2 are installed. ({exc})"
+        ) from exc
+
+    spec = get_backend(job.backend)
+    try:
+        model = create_depth_model(spec.id)
+    except ValueError as exc:
+        raise RuntimeError(
+            f"iw3 has no depth model named {spec.id}. Names are case-sensitive. ({exc})"
+        ) from exc
+
+    parser = create_parser(required_true=False)
+    written: list[Path] = []
+    for video in files:
+        if stop_event is not None and stop_event.is_set():
+            logger.info("Stopped.")
+            break
+        height, width, fps = _probe(video)
+        settings = _settings_for(job, height, width)
+        _prepare_model(model, spec, job, settings)
+        preview = job.preview_seconds is not None or job.preview_frame
+        output = job.output_dir / make_output_name(video.name, job.layout, preview=preview)
+        args = parser.parse_args([])
+        _fill_args(args, job, settings, video, output, fps)
+        set_state_args(args, stop_event=stop_event, tqdm_fn=make_tqdm(progress), depth_model=model)
+        logger.info(
+            "%s: %dx%d, divergence %.3f, focal %s",
+            video.name,
+            width,
+            height,
+            args.divergence,
+            "estimated by Depth Pro 2" if settings.focal_px is None else f"{settings.focal_px:.1f} px",
+        )
+        iw3_main(args)
+        if stop_event is not None and stop_event.is_set() and not output.is_file():
+            break
+        if not output.is_file():
+            raise RuntimeError(f"iw3 did not write {output}")
+        _remux_audio(output, video)
+        if settings.focal_px is not None and spec.focal == "estimated":
+            logger.info("Depth Pro 2 focal length for %s: %.1f px", video.name, settings.focal_px)
+        if preview:
+            png = output.with_suffix(".png")
+            _save_first_frame(output, png)
+            logger.info("Wrote %s", png)
+        logger.info("Wrote %s", output)
+        written.append(output)
+    return written
+
+
+def _prepare_model(model, spec, job: Job, settings: BaselineSettings) -> None:
+    if spec.id.startswith("DP2_"):
+        model.configure_baseline(
+            settings,
+            window=job.window,
+            overlap=job.overlap,
+            emit_positive=job.baseline_mode == "true",
+        )
+    if job.baseline_mode != "true":
+        return
+    if spec.metric and not spec.id.startswith("DP2_") and hasattr(model, "force_disparity"):
+        # iw3's metric video models default to a disparity output. Meters are
+        # what the baseline formula needs, and those meters come back negated.
+        model.force_disparity = False
+    from mono2vr.baseline import install_true_baseline
+
+    install_true_baseline(model, settings, polarity=spec.polarity, dilate=spec.id.startswith("DP2_"))
+
+
+def _settings_for(job: Job, height: int, width: int) -> BaselineSettings:
+    spec = get_backend(job.backend)
+    focal = job.focal_px
+    if job.baseline_mode == "true" and spec.focal == "fov" and focal is None:
+        focal = focal_px_from_fov(width, job.fov_deg)
+    divergence = None
+    if job.baseline_mode == "true":
+        divergence = divergence_for_frame(height, width, job.max_disparity_fraction, job.method)
+    return BaselineSettings(
+        baseline_m=job.baseline_m,
+        strength=float(job.strength),
+        convergence_m=float(job.convergence),
+        max_disparity_fraction=job.max_disparity_fraction,
+        fov_deg=job.fov_deg,
+        focal_px=focal,
+        method=job.method,
+        divergence=divergence,
+        frame_height=height,
+        frame_width=width,
+    )
+
+
+def _fill_args(args, job: Job, settings: BaselineSettings, video: Path, output: Path, fps: float) -> None:
+    args.input = str(video)
+    args.output = str(output)
+    args.yes = True
+    args.method = job.method
+    args.depth_model = job.backend
+    args.gpu = [job.gpu]
+    args.max_fps = job.max_fps
+    args.crf = job.crf
+    args.video_codec = job.codec
+    args.preset = "p5" if "nvenc" in job.codec else "medium"
+    args.pix_fmt = "yuv420p"
+    args.video_format = "mp4"
+    args.low_vram = job.low_vram
+    args.max_workers = 0
+    args.metadata = None
+    args.edge_dilation = list(job.edge_dilation)
+    args.half_sbs = job.layout == "half_sbs"
+    args.tb = job.layout == "full_tb"
+    args.half_tb = job.layout == "half_tb"
+    args.scene_detect = job.scene_detect
+    args.scene_cache_dir = str(local_root() / "cache" / "scenes")
+    Path(args.scene_cache_dir).mkdir(parents=True, exist_ok=True)
+    if job.baseline_mode == "true":
+        # "none" is preserved by iw3. Leaving the mapper unset would select
+        # div_6 for a metric model and bend the linear disparity.
+        args.mapper = "none"
+        args.foreground_scale = 0
+        args.ema_normalize = False
+        args.divergence = settings.divergence
+        args.convergence = 0.5
+    else:
+        args.ema_normalize = bool(job.ema)
+        args.divergence = job.strength
+        args.convergence = job.convergence
+    if job.start_time:
+        args.start_time = job.start_time
+    end = _preview_end(job, fps)
+    if end is not None:
+        args.end_time = _timestamp(end)
+
+
+def _preview_end(job: Job, fps: float) -> float | None:
+    start = _parse_timestamp(job.start_time) if job.start_time else 0.0
+    if job.preview_seconds is not None:
+        return start + float(job.preview_seconds)
+    if job.preview_frame:
+        # A still needs enough frames for one Depth Pro 2 clip, then the flush.
+        # Timestamps are whole seconds, so this is at least one second.
+        return start + max(1.0, job.window / max(fps, 1.0))
+    return None
+
+
+def _remux_audio(output: Path, source: Path) -> None:
+    from mono2vr.audio import remux_with_source_audio
+
+    scratch = work_dir() / f"{output.parent.name}-{output.stem}.mux.mp4"
+    try:
+        status = remux_with_source_audio(output, source, output, scratch)
+    except Exception as exc:
+        logger.warning("Could not copy the source audio (%s). The file keeps the audio iw3 wrote.", exc)
+        if scratch.exists():
+            scratch.unlink()
+        return
+    if status == "copied":
+        logger.info("Copied the source audio unchanged.")
+    else:
+        logger.info("The source has no audio stream.")
+
+
+def _save_first_frame(video: Path, png: Path) -> None:
+    import av
+    from PIL import Image
+
+    with av.open(str(video)) as container:
+        for frame in container.decode(container.streams.video[0]):
+            Image.fromarray(frame.to_ndarray(format="rgb24")).save(png)
+            return
+
+
+def _probe(video: Path) -> tuple[int, int, float]:
+    import av
+
+    with av.open(str(video)) as container:
+        stream = container.streams.video[0]
+        frame = next(container.decode(stream), None)
+        if frame is None:
+            raise RuntimeError(f"No video frames in {video}")
+        rate = float(stream.average_rate) if stream.average_rate else 30.0
+        return int(frame.height), int(frame.width), rate
+
+
+def _ensure_nunif() -> None:
+    root = project_root() / "third_party" / "nunif"
+    if not (root / "iw3" / "utils.py").is_file():
+        raise RuntimeError("nunif is not checked out. From the project folder run: git submodule update --init")
+    entry = str(root)
+    if entry not in sys.path:
+        sys.path.insert(0, entry)
+
+
+def _register_mime() -> None:
+    for suffix, mime in _MIME.items():
+        mimetypes.add_type(mime, suffix)
+
+
+def _timestamp(seconds: float) -> str:
+    total = max(0, int(round(seconds)))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours:d}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:02d}:{secs:02d}"
+
+
+def _parse_timestamp(text: str) -> float:
+    parts = [float(part) for part in str(text).split(":")]
+    if len(parts) == 3:
+        return parts[0] * 3600 + parts[1] * 60 + parts[2]
+    if len(parts) == 2:
+        return parts[0] * 60 + parts[1]
+    if len(parts) == 1:
+        return parts[0]
+    raise ValueError(f"Could not read a timestamp from {text!r}.")

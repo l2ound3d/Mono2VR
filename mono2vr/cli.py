@@ -1,0 +1,139 @@
+"""Command line entry point. ``python -m mono2vr.cli --help``"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+
+from mono2vr.backends import BACKENDS
+from mono2vr.job import Job
+from mono2vr.naming import LAYOUTS
+from mono2vr.paths import apply_local_env
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="mono2vr",
+        description="Convert one 2D video into side-by-side stereo for a VR headset.",
+    )
+    parser.add_argument("-i", "--input", action="append", help="Input video or a folder of videos. Repeatable.")
+    parser.add_argument("-o", "--output", help="Output folder.")
+    parser.add_argument("--backend", default="DP2_H", help="Depth model. Default: DP2_H. Use --list-backends.")
+    parser.add_argument("--list-backends", action="store_true", help="Print the built-in depth backends and exit.")
+    parser.add_argument("--layout", default="full_sbs", choices=LAYOUTS, help="Stereo layout. Default: full_sbs.")
+    parser.add_argument("--method", default="row_flow_v3", help="iw3 stereo method. Default: row_flow_v3.")
+    parser.add_argument(
+        "--baseline-mode",
+        default="auto",
+        choices=("auto", "true", "relative"),
+        help="auto uses true baseline for metric depth and iw3 divergence for relative depth.",
+    )
+    parser.add_argument(
+        "--strength",
+        type=float,
+        default=None,
+        help="Metric mode: scale on the 65 mm baseline (1 is 65 mm). Relative mode: iw3 divergence.",
+    )
+    parser.add_argument(
+        "--convergence",
+        type=float,
+        default=None,
+        help="Metric mode: screen distance Z_c in meters. Relative mode: iw3 convergence, 0 to 1.",
+    )
+    parser.add_argument("--fov-deg", type=float, default=60.0, help="Horizontal field of view when a model has no focal length.")
+    parser.add_argument("--focal-px", type=float, default=None, help="Override the focal length in pixels.")
+    parser.add_argument(
+        "--max-disparity",
+        type=float,
+        default=0.025,
+        help="Comfort clamp as a fraction of the frame width. Default: 0.025.",
+    )
+    parser.add_argument("--baseline-m", type=float, default=0.065, help="Interpupillary baseline in meters. Default: 0.065.")
+    parser.add_argument("--window", type=int, default=16, help="Depth Pro 2 clip length. Default: 16.")
+    parser.add_argument("--overlap", type=int, default=4, help="Frames shared by consecutive Depth Pro 2 clips. Default: 4.")
+    parser.add_argument("--scene-detect", action=argparse.BooleanOptionalAction, default=True)
+    ema = parser.add_mutually_exclusive_group()
+    ema.add_argument("--ema", dest="ema", action="store_true")
+    ema.add_argument("--no-ema", dest="ema", action="store_false")
+    parser.set_defaults(ema=None)
+    parser.add_argument("--codec", default="libx264", help="Video codec. nvenc presets use p5. Default: libx264.")
+    parser.add_argument("--crf", type=int, default=18)
+    parser.add_argument("--max-fps", type=float, default=120.0, help="Do not drop 60 fps sources. Default: 120.")
+    parser.add_argument("--gpu", type=int, default=0, help="GPU index. -1 is the CPU.")
+    parser.add_argument("--low-vram", action="store_true")
+    parser.add_argument("--preview-seconds", type=float, default=None, help="Encode only this many seconds.")
+    parser.add_argument("--preview-frame", action="store_true", help="Encode a short preview and save a PNG of the first frame.")
+    parser.add_argument("--start-time", default=None, help="Start at this offset. Seconds, or hh:mm:ss.")
+    parser.add_argument("--gui", action="store_true", help="Open the window instead of converting.")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    apply_local_env()
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.list_backends:
+        for backend in BACKENDS:
+            kind = "metric" if backend.metric else "relative"
+            print(f"{backend.id}\t{kind}\t{backend.label}")
+        return 0
+    if args.gui:
+        try:
+            from mono2vr.gui import main as gui_main
+        except ImportError as exc:
+            print(f"The window needs tkinter. {exc}", file=sys.stderr)
+            return 1
+        gui_main()
+        return 0
+    if not args.input or not args.output:
+        parser.error("-i and -o are required")
+    from mono2vr.engine import convert
+
+    job = Job(
+        inputs=tuple(args.input),
+        output_dir=args.output,
+        backend=args.backend,
+        layout=args.layout,
+        method=args.method,
+        baseline_mode=args.baseline_mode,
+        strength=args.strength,
+        convergence=args.convergence,
+        fov_deg=args.fov_deg,
+        focal_px=args.focal_px,
+        max_disparity_fraction=args.max_disparity,
+        baseline_m=args.baseline_m,
+        window=args.window,
+        overlap=args.overlap,
+        scene_detect=args.scene_detect,
+        ema=args.ema,
+        codec=args.codec,
+        crf=args.crf,
+        max_fps=args.max_fps,
+        gpu=args.gpu,
+        low_vram=args.low_vram,
+        preview_seconds=args.preview_seconds,
+        preview_frame=args.preview_frame,
+        start_time=_as_timestamp(args.start_time) if args.start_time else None,
+    )
+    try:
+        written = convert(job)
+    except Exception as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    for path in written:
+        print(path)
+    return 0
+
+
+def _as_timestamp(text: str) -> str:
+    if ":" in text:
+        return text
+    from mono2vr.engine import _timestamp
+
+    return _timestamp(float(text))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

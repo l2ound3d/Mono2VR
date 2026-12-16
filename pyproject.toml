@@ -1,0 +1,26 @@
+[project]
+name = "mono2vr"
+version = "0.1.0"
+description = "Convert one ordinary 2D video into side-by-side stereo for VR headsets"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+dependencies = [
+    "av>=14",
+    "numpy>=1.26",
+    "pillow>=10",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+mono2vr = "mono2vr.cli:main"
+mono2vr-gui = "mono2vr.gui:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["mono2vr*"]
