@@ -6,8 +6,8 @@ import argparse
 import logging
 import sys
 
-from mono2vr.backends import BACKENDS
-from mono2vr.job import Job
+from mono2vr.backends import BACKENDS, DEFAULT_BACKEND
+from mono2vr.job import Job, parse_convergence
 from mono2vr.naming import LAYOUTS
 from mono2vr.paths import apply_local_env
 
@@ -19,7 +19,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("-i", "--input", action="append", help="Input video or a folder of videos. Repeatable.")
     parser.add_argument("-o", "--output", help="Output folder.")
-    parser.add_argument("--backend", default="DP2_H", help="Depth model. Default: DP2_H. Use --list-backends.")
+    parser.add_argument(
+        "--backend",
+        default=DEFAULT_BACKEND,
+        help=f"Depth model. Default: {DEFAULT_BACKEND}. Use --list-backends.",
+    )
     parser.add_argument("--list-backends", action="store_true", help="Print the built-in depth backends and exit.")
     parser.add_argument("--layout", default="full_sbs", choices=LAYOUTS, help="Stereo layout. Default: full_sbs.")
     parser.add_argument("--method", default="row_flow_v3", help="iw3 stereo method. Default: row_flow_v3.")
@@ -31,15 +35,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--strength",
+        "--depth-boost",
         type=float,
         default=None,
-        help="Metric mode: scale on the 65 mm baseline (1 is 65 mm). Relative mode: iw3 divergence.",
+        help=(
+            "Metric mode: depth boost on the 65 mm baseline. "
+            "1.0 is a real 65 mm; higher adds pop on wide shots. "
+            "Relative mode: iw3 divergence."
+        ),
     )
     parser.add_argument(
         "--convergence",
-        type=float,
+        type=parse_convergence,
         default=None,
-        help="Metric mode: screen distance Z_c in meters. Relative mode: iw3 convergence, 0 to 1.",
+        help=(
+            "Metric mode: 'auto' (default) sets the screen distance from each scene's nearer depth, "
+            "or pass meters for a fixed distance. Relative mode: iw3 convergence, 0 to 1 (default 0.5)."
+        ),
     )
     parser.add_argument("--fov-deg", type=float, default=60.0, help="Horizontal field of view when a model has no focal length.")
     parser.add_argument("--focal-px", type=float, default=None, help="Override the focal length in pixels.")

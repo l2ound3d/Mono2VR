@@ -19,6 +19,7 @@ from mono2vr.disparity import (
     eye_pixel_shifts,
     focal_px_from_fov,
     full_disparity,
+    nearer_convergence_m,
 )
 from mono2vr.job import Job
 from mono2vr.naming import make_output_name
@@ -43,7 +44,10 @@ def render_sbs_frame(rgb: np.ndarray, settings: BaselineSettings, layout: str, z
     frame = _even(rgb)
     height, width = frame.shape[:2]
     focal = settings.focal_px if settings.focal_px else focal_px_from_fov(width, settings.fov_deg)
-    disparity = float(full_disparity(z_m, float(focal), settings.effective_baseline_m, settings.convergence_m))
+    convergence = settings.convergence_m
+    if convergence is None:
+        convergence = nearer_convergence_m(z_m)
+    disparity = float(full_disparity(z_m, float(focal), settings.effective_baseline_m, convergence))
     limit = float(settings.max_disparity_fraction) * width
     disparity = float(np.clip(disparity, -limit, limit))
     left_shift, right_shift = eye_pixel_shifts(disparity)
@@ -63,7 +67,7 @@ def convert_mock(job: Job, video: Path, progress=None, stop_event=None) -> Path:
     settings = BaselineSettings(
         baseline_m=job.baseline_m,
         strength=float(job.strength),
-        convergence_m=float(job.convergence),
+        convergence_m=None if job.convergence is None else float(job.convergence),
         max_disparity_fraction=job.max_disparity_fraction,
         fov_deg=job.fov_deg,
         focal_px=job.focal_px if job.focal_px is not None else focal_px_from_fov(width, job.fov_deg),
@@ -79,17 +83,29 @@ def convert_mock(job: Job, video: Path, progress=None, stop_event=None) -> Path:
         png = output.with_suffix(".png")
         Image.fromarray(stereo[0]).save(png)
     scratch = work_dir() / f"{output.parent.name}-{output.stem}.mux.mp4"
-    remux_with_source_audio(output, video, output, scratch)
+    audio_start = None
+    audio_end = None
+    if job.preview_seconds is not None or job.preview_frame:
+        rate = _fps(video)
+        audio_start, audio_end = 0.0, len(stereo) / rate
+    remux_with_source_audio(output, video, output, scratch, audio_start=audio_start, audio_end=audio_end)
     return output
 
 
-def write_synthetic_video(path: Path, frames: list[np.ndarray], fps: int = 10, audio: bool = True) -> None:
+def write_synthetic_video(
+    path: Path,
+    frames: list[np.ndarray],
+    fps: int = 10,
+    audio: bool = True,
+    audio_seconds: float | None = None,
+    gop: int | None = None,
+) -> None:
     """Write a tiny clip. Used by the app's tests and safe to call from them."""
     path.parent.mkdir(parents=True, exist_ok=True)
     video_codec = first_encoder(("libx264", "mpeg4"))
     with av.open(str(path), mode="w") as container:
         stream = container.add_stream(video_codec, rate=fps)
-        _configure_video(stream, frames[0].shape[1], frames[0].shape[0], video_codec, crf="28")
+        _configure_video(stream, frames[0].shape[1], frames[0].shape[0], video_codec, crf="28", gop=gop)
         audio_stream = None
         if audio:
             audio_codec = first_encoder(("aac", "mp3", "ac3"))
@@ -102,14 +118,7 @@ def write_synthetic_video(path: Path, frames: list[np.ndarray], fps: int = 10, a
         for packet in stream.encode():
             container.mux(packet)
         if audio_stream is not None:
-            samples = (0.2 * np.sin(2 * np.pi * 440 * np.arange(4410) / 44100)).astype(np.float32)
-            audio_frame = av.AudioFrame.from_ndarray(samples.reshape(1, -1), format="fltp", layout="mono")
-            audio_frame.sample_rate = 44100
-            audio_frame.pts = 0
-            for packet in audio_stream.encode(audio_frame):
-                container.mux(packet)
-            for packet in audio_stream.encode():
-                container.mux(packet)
+            _write_tone(container, audio_stream, 0.1 if audio_seconds is None else audio_seconds)
 
 
 def first_encoder(names: tuple[str, ...]) -> str:
@@ -165,13 +174,40 @@ def _write_video(path: Path, frames: list[np.ndarray], fps: float) -> None:
             container.mux(packet)
 
 
-def _configure_video(stream, width: int, height: int, codec: str, crf: str) -> None:
+def _configure_video(stream, width: int, height: int, codec: str, crf: str, gop: int | None = None) -> None:
     context = getattr(stream, "cctx", stream)
     context.width = int(width)
     context.height = int(height)
     context.pix_fmt = "yuv420p"
+    if gop is not None and gop > 0:
+        context.gop_size = int(gop)
     if codec == "libx264":
-        context.options = {"preset": "ultrafast", "crf": crf}
+        options = {"preset": "ultrafast", "crf": crf}
+        if gop is not None and gop > 0:
+            options["g"] = str(int(gop))
+            options["keyint_min"] = str(int(gop))
+            options["sc_threshold"] = "0"
+        context.options = options
+
+
+def _write_tone(container, audio_stream, seconds: float) -> None:
+    sample_rate = 44100
+    count = max(1, int(round(float(seconds) * sample_rate)))
+    samples = (0.2 * np.sin(2 * np.pi * 440 * np.arange(count) / sample_rate)).astype(np.float32)
+    frame_size = 1024
+    pts = 0
+    for offset in range(0, count, frame_size):
+        chunk = samples[offset : offset + frame_size]
+        if chunk.size < frame_size:
+            chunk = np.pad(chunk, (0, frame_size - chunk.size))
+        audio_frame = av.AudioFrame.from_ndarray(chunk.reshape(1, -1), format="fltp", layout="mono")
+        audio_frame.sample_rate = sample_rate
+        audio_frame.pts = pts
+        pts += frame_size
+        for packet in audio_stream.encode(audio_frame):
+            container.mux(packet)
+    for packet in audio_stream.encode():
+        container.mux(packet)
 
 
 def _even(frame: np.ndarray) -> np.ndarray:

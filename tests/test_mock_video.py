@@ -7,7 +7,14 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from mono2vr.audio import audio_payloads
+from mono2vr.audio import (
+    aligned_audio_span,
+    audio_duration_seconds,
+    audio_payloads,
+    encoded_origin_seconds,
+    remux_with_source_audio,
+    video_duration_seconds,
+)
 from mono2vr.cli import build_parser
 from mono2vr.disparity import BaselineSettings, full_disparity
 from mono2vr.engine import convert
@@ -106,9 +113,86 @@ def test_half_and_top_bottom_files(tmp_path):
             assert (frame.width, frame.height) == (width, height)
 
 
+def test_preview_audio_matches_the_frames_written(tmp_path):
+    source = tmp_path / "long.mp4"
+    frames = [_frame() for _index in range(20)]
+    write_synthetic_video(source, frames, fps=10, audio=True, audio_seconds=3.0)
+    source_audio = audio_duration_seconds(source)
+    assert source_audio > 2.5
+    assert video_duration_seconds(source) == pytest.approx(2.0, abs=0.25)
+    output = convert(
+        Job(
+            inputs=(source,),
+            output_dir=tmp_path / "preview",
+            backend="mock",
+            layout="full_sbs",
+            focal_px=64.0,
+            max_disparity_fraction=0.2,
+            preview_seconds=0.5,
+        )
+    )[0]
+    written_audio = audio_duration_seconds(output)
+    assert written_audio < 0.9
+    assert written_audio > 0.3
+    assert len(audio_payloads(output)) < len(audio_payloads(source))
+
+
+def _keyframe_times(path):
+    times = []
+    with av.open(str(path)) as container:
+        stream = container.streams.video[0]
+        for packet in container.demux(stream):
+            if packet.is_keyframe and packet.pts is not None and stream.time_base is not None:
+                times.append(float(packet.pts * stream.time_base))
+    return times
+
+
+def test_audio_trim_starts_at_the_requested_source_time(tmp_path):
+    source = tmp_path / "tone.mp4"
+    frames = [_frame() for _index in range(30)]
+    write_synthetic_video(source, frames, fps=10, audio=True, audio_seconds=3.0)
+    picture = tmp_path / "picture.mp4"
+    write_synthetic_video(picture, frames[:5], fps=10, audio=False)
+    output = tmp_path / "cut.mp4"
+    remux_with_source_audio(picture, source, output, tmp_path / "cut.mux.mp4", audio_start=1.0, audio_end=1.5)
+    assert 0.3 < audio_duration_seconds(output) < 0.8
+    with av.open(str(output)) as container:
+        stream = container.streams.audio[0]
+        begins = []
+        for packet in container.demux(stream):
+            if packet.pts is None or packet.time_base is None or packet.size == 0:
+                continue
+            begins.append(float(packet.pts * packet.time_base))
+    assert begins
+    assert begins[0] < 0.05
+    assert max(begins) < 0.6
+
+
+def test_audio_window_starts_at_the_keyframe_iw3_encodes(tmp_path):
+    # A requested start of 0.8 s is not the audio origin when the previous
+    # keyframe is earlier. iw3 encodes from that keyframe.
+    source = tmp_path / "gop.mp4"
+    frames = [_frame() for _index in range(30)]
+    write_synthetic_video(source, frames, fps=10, audio=False, gop=5)
+    keys = _keyframe_times(source)
+    assert len(keys) >= 2, keys
+    origin = encoded_origin_seconds(source, 0.8)
+    expected = max(stamp for stamp in keys if stamp <= 0.8 + 1e-3)
+    assert origin == pytest.approx(expected, abs=0.05)
+    assert origin < 0.8
+    start, end = aligned_audio_span(origin, video_duration=0.5)
+    assert (start, end) == pytest.approx((origin, origin + 0.5))
+
+
 def test_cli_help_and_mock_convert(tmp_path):
     args = build_parser().parse_args(["-i", "a.mp4", "-o", "out", "--backend", "mock"])
     assert args.ema is None
+    defaults = build_parser().parse_args(["-i", "a.mp4", "-o", "out"])
+    assert defaults.backend == "DP2_S"
+    assert defaults.convergence is None
+    boosted = build_parser().parse_args(["-i", "a.mp4", "-o", "out", "--depth-boost", "2", "--convergence", "auto"])
+    assert boosted.strength == 2.0
+    assert boosted.convergence is None
     env = os.environ.copy()
     env["MONO2VR_LOCAL"] = str(project_root() / ".local")
     help_run = subprocess.run(

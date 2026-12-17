@@ -39,6 +39,14 @@ def test_pytest_tmp_is_project_local(tmp_path):
     assert not str(tmp_path).startswith("/tmp")
 
 
+def test_run_cli_forwards_short_options_verbatim():
+    text = (project_root() / "scripts" / "run-cli.ps1").read_text(encoding="utf-8")
+    lowered = text.lower()
+    assert "param(" not in lowered
+    assert "$args" in text
+    assert "@cliargs" in lowered
+
+
 def test_sources_do_not_hardcode_system_locations():
     letter = "C"
     forbidden = (letter + ":\\", letter + ":/")

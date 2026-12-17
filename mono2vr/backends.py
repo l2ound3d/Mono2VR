@@ -106,6 +106,9 @@ BACKENDS: tuple[Backend, ...] = (
 
 BY_ID = {item.id: item for item in BACKENDS}
 
+# DP2_S is about 9 fps on an RTX 5090. DP2_H is about 1.3 fps and uses much more VRAM.
+DEFAULT_BACKEND = "DP2_S"
+
 _METRIC_PREFIXES = ("Any_V2_N", "Any_V2_K", "ZoeD")
 
 

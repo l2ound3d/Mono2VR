@@ -56,11 +56,12 @@ def convert(job: Job, progress=None, stop_event=None) -> list[Path]:
 def _log_job(job: Job) -> None:
     logger.info("Backend %s, %s mode, layout %s, method %s", job.backend, job.baseline_mode, job.layout, job.method)
     if job.baseline_mode == "true":
+        screen = "auto" if job.convergence is None else f"{job.convergence:.2f} m"
         logger.info(
-            "True baseline %.0f mm times %.2f, screen at %.2f m, comfort clamp %.1f%% of width",
+            "True baseline %.0f mm, depth boost %.2f, screen %s, comfort clamp %.1f%% of width",
             job.baseline_m * 1000.0,
             job.strength,
-            job.convergence,
+            screen,
             job.max_disparity_fraction * 100.0,
         )
     else:
@@ -115,9 +116,7 @@ def _convert_iw3(job: Job, files: list[Path], progress, stop_event) -> list[Path
             break
         if not output.is_file():
             raise RuntimeError(f"iw3 did not write {output}")
-        _remux_audio(output, video)
-        if settings.focal_px is not None and spec.focal == "estimated":
-            logger.info("Depth Pro 2 focal length for %s: %.1f px", video.name, settings.focal_px)
+        _remux_audio(output, video, job)
         if preview:
             png = output.with_suffix(".png")
             _save_first_frame(output, png)
@@ -157,7 +156,7 @@ def _settings_for(job: Job, height: int, width: int) -> BaselineSettings:
     return BaselineSettings(
         baseline_m=job.baseline_m,
         strength=float(job.strength),
-        convergence_m=float(job.convergence),
+        convergence_m=None if job.convergence is None else float(job.convergence),
         max_disparity_fraction=job.max_disparity_fraction,
         fov_deg=job.fov_deg,
         focal_px=focal,
@@ -221,19 +220,40 @@ def _preview_end(job: Job, fps: float) -> float | None:
     return None
 
 
-def _remux_audio(output: Path, source: Path) -> None:
-    from mono2vr.audio import remux_with_source_audio
+def _remux_audio(output: Path, source: Path, job: Job) -> None:
+    from mono2vr.audio import aligned_audio_span, encoded_origin_seconds, remux_with_source_audio, video_duration_seconds
 
     scratch = work_dir() / f"{output.parent.name}-{output.stem}.mux.mp4"
+    audio_start = None
+    audio_end = None
+    partial = job.preview_seconds is not None or job.preview_frame or bool(job.start_time)
+    if partial:
+        duration = video_duration_seconds(output)
+        if duration > 0:
+            origin = encoded_origin_seconds(source, _parse_timestamp(job.start_time) if job.start_time else None)
+            audio_start, audio_end = aligned_audio_span(origin, duration)
+            logger.info("Audio %.2f s to %.2f s of the source, matching the frames written.", audio_start, audio_end)
+        else:
+            logger.warning("The written video duration could not be read, so the full source audio was copied.")
     try:
-        status = remux_with_source_audio(output, source, output, scratch)
+        status = remux_with_source_audio(
+            output,
+            source,
+            output,
+            scratch,
+            audio_start=audio_start,
+            audio_end=audio_end,
+        )
     except Exception as exc:
         logger.warning("Could not copy the source audio (%s). The file keeps the audio iw3 wrote.", exc)
         if scratch.exists():
             scratch.unlink()
         return
     if status == "copied":
-        logger.info("Copied the source audio unchanged.")
+        if audio_start is not None:
+            logger.info("Copied the source audio for the frames that were written.")
+        else:
+            logger.info("Copied the source audio unchanged.")
     else:
         logger.info("The source has no audio stream.")
 

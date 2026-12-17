@@ -7,8 +7,8 @@ import queue
 import threading
 from pathlib import Path
 
-from mono2vr.backends import BACKENDS, get_backend
-from mono2vr.job import Job
+from mono2vr.backends import BACKENDS, DEFAULT_BACKEND, get_backend
+from mono2vr.job import Job, parse_convergence
 from mono2vr.naming import LAYOUTS
 
 logger = logging.getLogger("mono2vr")
@@ -53,13 +53,13 @@ class App:
 
         self.input_var = tk.StringVar()
         self.output_var = tk.StringVar()
-        self.backend_var = tk.StringVar(value="DP2_H")
+        self.backend_var = tk.StringVar(value=DEFAULT_BACKEND)
         self.custom_var = tk.StringVar()
         self.method_var = tk.StringVar(value="row_flow_v3")
         self.layout_var = tk.StringVar(value="full_sbs")
         self.codec_var = tk.StringVar(value="libx264")
         self.strength_var = tk.StringVar(value="1.0")
-        self.convergence_var = tk.StringVar(value="2.0")
+        self.convergence_var = tk.StringVar(value="auto")
         self.fov_var = tk.StringVar(value="60")
         self.focal_var = tk.StringVar()
         self.clamp_var = tk.StringVar(value="0.025")
@@ -104,14 +104,18 @@ class App:
         ttk.Label(options, text="Codec").pack(side="left", padx=(16, 4))
         ttk.Combobox(options, textvariable=self.codec_var, values=_CODECS, state="readonly", width=14).pack(side="left")
 
-        self.strength_label = ttk.Label(frame, text="Baseline scale")
+        self.strength_label = ttk.Label(frame, text="Depth boost (1 = 65 mm)")
         self.strength_label.grid(row=6, column=0, sticky="w", **pad)
         self.strength_box = ttk.Spinbox(frame, textvariable=self.strength_var, from_=0.1, to=10, increment=0.1, width=8)
         self.strength_box.grid(row=6, column=1, sticky="w", **pad)
-        self.convergence_label = ttk.Label(frame, text="Convergence")
+        self.strength_hint = ttk.Label(frame, text="", wraplength=460)
+        self.strength_hint.grid(row=6, column=2, columnspan=2, sticky="w", **pad)
+        self.convergence_label = ttk.Label(frame, text="Screen distance")
         self.convergence_label.grid(row=7, column=0, sticky="w", **pad)
-        self.convergence_box = ttk.Spinbox(frame, textvariable=self.convergence_var, from_=0.0, to=100, increment=0.1, width=8)
+        self.convergence_box = ttk.Entry(frame, textvariable=self.convergence_var, width=12)
         self.convergence_box.grid(row=7, column=1, sticky="w", **pad)
+        self.convergence_hint = ttk.Label(frame, text="", wraplength=460)
+        self.convergence_hint.grid(row=7, column=2, columnspan=2, sticky="w", **pad)
 
         extra = ttk.Frame(frame)
         extra.grid(row=8, column=0, columnspan=4, sticky="ew")
@@ -187,18 +191,22 @@ class App:
         self.note.configure(text=spec.license_note)
         metric = spec.metric
         if metric:
-            self.strength_label.configure(text="Baseline scale (1 = 65 mm)")
-            self.convergence_label.configure(text="Screen distance Z_c (m)")
+            self.strength_label.configure(text="Depth boost (1 = 65 mm)")
+            self.strength_hint.configure(text="Higher than 1 widens the 65 mm baseline when a wide shot looks flat.")
+            self.convergence_label.configure(text="Screen distance (auto or m)")
+            self.convergence_hint.configure(text="auto puts each scene's nearer subject on the screen.")
             self.ema_var.set(False)
             self.ema_check.state(["disabled"])
         else:
             self.strength_label.configure(text="3D strength (divergence)")
+            self.strength_hint.configure(text="iw3 divergence. Higher is stronger.")
             self.convergence_label.configure(text="Convergence (0 to 1)")
+            self.convergence_hint.configure(text="0 is the far plane, 1 is the near plane.")
             self.ema_check.state(["!disabled"])
         if self._last_metric is not None and self._last_metric != metric:
             if metric:
                 self.strength_var.set("1.0")
-                self.convergence_var.set("2.0")
+                self.convergence_var.set("auto")
             else:
                 self.strength_var.set("2.0")
                 self.convergence_var.set("0.5")
@@ -216,7 +224,7 @@ class App:
             layout=self.layout_var.get(),
             method=self.method_var.get(),
             strength=float(self.strength_var.get()),
-            convergence=float(self.convergence_var.get()),
+            convergence=parse_convergence(self.convergence_var.get()),
             fov_deg=float(self.fov_var.get()),
             focal_px=float(focal_text) if focal_text else None,
             max_disparity_fraction=float(self.clamp_var.get()),

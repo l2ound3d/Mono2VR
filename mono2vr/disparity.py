@@ -22,6 +22,10 @@ import numpy as np
 
 BASELINE_M = 0.065
 DEFAULT_CONVERGENCE_M = 2.0
+# Nearer part of a scene, not the single nearest pixel (that is often a speck).
+AUTO_CONVERGENCE_PERCENTILE = 10.0
+# Spatial stride when estimating that percentile. Index 0 is always kept.
+AUTO_DEPTH_STRIDE = 8
 DEFAULT_MAX_DISPARITY_FRACTION = 0.025
 DEFAULT_FOV_DEG = 60.0
 WARP_CONVERGENCE = 0.5
@@ -52,7 +56,8 @@ Z_MAX_M = 1.0e4
 class BaselineSettings:
     baseline_m: float = BASELINE_M
     strength: float = 1.0
-    convergence_m: float = DEFAULT_CONVERGENCE_M
+    # None means "pick Z_c from this scene's nearer depth and hold it until the next cut".
+    convergence_m: float | None = DEFAULT_CONVERGENCE_M
     max_disparity_fraction: float = DEFAULT_MAX_DISPARITY_FRACTION
     fov_deg: float = DEFAULT_FOV_DEG
     focal_px: float | None = None
@@ -63,6 +68,7 @@ class BaselineSettings:
 
     @property
     def effective_baseline_m(self) -> float:
+        """65 mm times the depth boost. 1.0 is a real interpupillary baseline."""
         return float(self.baseline_m) * float(self.strength)
 
 
@@ -87,6 +93,63 @@ def focal_px_from_fov(width: int, fov_deg: float = DEFAULT_FOV_DEG) -> float:
     if not 0 < fov_deg < 180:
         raise ValueError("Field of view must be between 0 and 180 degrees.")
     return (width / 2.0) / np.tan(np.deg2rad(fov_deg) / 2.0)
+
+
+def implied_fov_deg(focal_px: float, width: int) -> float:
+    """Horizontal field of view implied by a focal length, in degrees."""
+    if focal_px <= 0 or width <= 0:
+        raise ValueError("Focal length and frame width must be positive.")
+    return float(np.rad2deg(2.0 * np.arctan(float(width) / (2.0 * float(focal_px)))))
+
+
+def effective_focal_px(settings: BaselineSettings, width: int | None = None) -> float:
+    """The focal length the warp will use, including the field-of-view fallback."""
+    if settings.focal_px is not None and settings.focal_px > 0:
+        return float(settings.focal_px)
+    frame_width = int(width or settings.frame_width or 0)
+    if frame_width <= 0:
+        raise ValueError("Frame width is required when no focal length was estimated.")
+    return float(focal_px_from_fov(frame_width, settings.fov_deg))
+
+
+def nearer_convergence_m(depth_m, percentile: float = AUTO_CONVERGENCE_PERCENTILE) -> float:
+    """Screen distance from the nearer part of one scene, in meters.
+
+    A fixed screen at 2 m puts a subject standing at 12 m beyond the comfort
+    clamp, so every pixel gets the same shift. The low percentile is the
+    nearer subject, and it ignores a one-pixel speck at the very front.
+    """
+    if not 0.0 < float(percentile) < 100.0:
+        raise ValueError("The convergence percentile must be between 0 and 100.")
+    values = np.asarray(depth_m, dtype=np.float64)
+    if values.size == 0:
+        return float(DEFAULT_CONVERGENCE_M)
+    if values.ndim >= 2 and AUTO_DEPTH_STRIDE > 1:
+        slc = [slice(None)] * values.ndim
+        slc[-1] = slice(None, None, AUTO_DEPTH_STRIDE)
+        slc[-2] = slice(None, None, AUTO_DEPTH_STRIDE)
+        values = values[tuple(slc)]
+    finite = values[np.isfinite(values) & (values > 0)]
+    if finite.size == 0:
+        return float(DEFAULT_CONVERGENCE_M)
+    distance = float(np.percentile(finite, float(percentile)))
+    return float(np.clip(distance, Z_MIN_M, Z_MAX_M))
+
+
+class SceneConvergence:
+    """One screen distance per scene. A cut calls ``reset``."""
+
+    def __init__(self, percentile: float = AUTO_CONVERGENCE_PERCENTILE):
+        self.percentile = float(percentile)
+        self.locked: float | None = None
+
+    def reset(self) -> None:
+        self.locked = None
+
+    def resolve(self, depth_m) -> float:
+        if self.locked is None:
+            self.locked = nearer_convergence_m(depth_m, self.percentile)
+        return self.locked
 
 
 def divergence_cap(method: str) -> float:
@@ -139,12 +202,12 @@ def warp_depth_from_z(z, settings: BaselineSettings, frame_hw: tuple[int, int] |
         height, width = settings.frame_height, settings.frame_width
     else:
         height, width = frame_hw
+    if settings.convergence_m is None:
+        raise ValueError("Screen distance is automatic and has not been set for this scene.")
     divergence = settings.divergence
     if divergence is None:
         divergence = divergence_for_frame(height, width, settings.max_disparity_fraction, settings.method)
-    focal = settings.focal_px
-    if focal is None:
-        focal = focal_px_from_fov(width, settings.fov_deg)
+    focal = effective_focal_px(settings, width)
     disparity = full_disparity(z, focal, settings.effective_baseline_m, settings.convergence_m)
     return pixels_to_warp_depth(disparity, divergence, max(height, width))
 

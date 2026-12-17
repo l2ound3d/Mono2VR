@@ -13,7 +13,7 @@ Pinned checkouts:
 
 The target machine is Windows 11 with an RTX 5090 (Blackwell, sm_120). PyTorch has to be the CUDA 12.8 build, version 2.7 or newer.
 
-Python 3.11 or 3.12 is required. The setup script creates a virtual environment and puts every cache under a folder you choose. The default is `.local` inside the project: the venv, model weights, Hugging Face and torch caches, and temp files. If the project itself is on the Windows system drive, pass `-LocalRoot` on another drive. The script refuses to create those caches on the system drive.
+Python 3.11 or newer is required. The setup script prefers 3.12 when the `py` launcher has it; 3.14.5 worked on the RTX 5090 machine. The script creates a virtual environment and puts every cache under a folder you choose. The default is `.local` inside the project: the venv, model weights, Hugging Face and torch caches, and temp files. If the project itself is on the Windows system drive, pass `-LocalRoot` on another drive. The script refuses to create those caches on the system drive.
 
 ```powershell
 git clone --recurse-submodules https://origin.cursor.com/git/l2ound3d/tmp-8b815d4c791c6145.git
@@ -26,17 +26,19 @@ Leave `-LocalRoot` off when the clone is already on another drive. Setup then us
 ```powershell
 .\Mono2VR.bat
 .\scripts\run-cli.ps1 -i D:\clips\film.mp4 -o D:\clips\out --backend DP2_S --preview-seconds 5
-.\scripts\run-cli.ps1 -i D:\clips\film.mp4 -o D:\clips\out --backend DP2_H
+.\scripts\run-cli.ps1 -i D:\clips\film.mp4 -o D:\clips\out --depth-boost 2
 D:\mono2vr-local\venv\Scripts\python.exe -m pytest
 ```
 
-`DP2_S` is the small checkpoint (about 97 MB) and is the right first run. `DP2_H` is the H+ model (about 3.5 GB) and is the default, which matches the Depth Pro 2 paper. Weights download into the local torch cache on first use. B and L sit between those two.
+`scripts\run-cli.ps1` forwards every argument as typed. `-i` and `-o` are not PowerShell parameters.
 
-Depth Pro 2's own install notes cover Linux and Apple silicon. Whether `pip install -e third_party/ml-depth-pro-2` and a short forward pass succeed on Windows is part of the GPU check below. The setup script stops with that install's error if it does not.
+`DP2_S` is the default. On an RTX 5090 it held about 9.4 fps on a 16 s 1920×800 clip (52 s). `DP2_H` is the H+ model from the Depth Pro 2 paper; the same clip took 304 s (about 1.3 fps) and about 14.6 GB more VRAM. `VDA_S` took 23 s and is the faster relative-depth choice when metric scale is not required. Weights download into the local torch cache on first use. B and L sit between S and H.
+
+Depth Pro 2's own install notes cover Linux and Apple silicon. On the RTX 5090 machine (Windows 11, Python 3.14.5, torch 2.11.0+cu128) the install and a bf16 forward both succeeded. The setup script still stops with that install's error if it does not.
 
 ## Window and command line
 
-The window asks for an input video (or a folder), an output folder, a depth backend, 3D strength, convergence, a layout, and a codec. Full SBS is the default. Preview 5 s encodes the opening five seconds. Preview frame encodes about a second, long enough for one Depth Pro 2 clip, and saves a PNG of the first stereo frame. Convert encodes the whole file. Stop sets the event iw3 watches.
+The window asks for an input video (or a folder), an output folder, a depth backend, depth boost, screen distance, a layout, and a codec. Full SBS is the default. The depth backend starts on `DP2_S`. Preview 5 s encodes the opening five seconds and keeps only that much of the soundtrack. Preview frame encodes about a second, long enough for one Depth Pro 2 clip, and saves a PNG of the first stereo frame. Convert encodes the whole file. Stop sets the event iw3 watches.
 
 ```text
 python -m mono2vr
@@ -44,6 +46,7 @@ python -m mono2vr.cli --help
 python -m mono2vr.cli --list-backends
 python -m mono2vr.cli -i film.mp4 -o out --backend VDA_Metric_S --fov-deg 60
 python -m mono2vr.cli -i film.mp4 -o out --backend VDA_S --strength 2.5 --convergence 0.5
+python -m mono2vr.cli -i film.mp4 -o out --backend DP2_S --depth-boost 2 --convergence 4
 ```
 
 On Windows, prefer `scripts\run-cli.ps1` and `Mono2VR.bat` so the project venv is the one that runs.
@@ -70,7 +73,13 @@ For a metric model the per-pixel disparity is
 d = f_px * B * (1/Z - 1/Z_c)
 ```
 
-`B` is 0.065 m times the strength slider (1.0 is a real 65 mm baseline). `Z` is metric depth. `Z_c` is the screen distance, default 2 m. Depth Pro 2 supplies `f_px`. Other metric models use the horizontal field of view, default 60 degrees, unless `--focal-px` is set. Depth is clipped to a sane range before the division. Disparity is then clipped to the comfort limit, default 2.5 percent of the frame width.
+`B` is 0.065 m times the depth boost (the strength control). 1.0 is a real 65 mm baseline. `Z` is metric depth. `Z_c` is the screen distance. The default is `auto`: at each scene cut, `Z_c` is the 10th percentile of that scene's depth (the nearer subject, not a one-pixel speck) and it is held until the next cut. The log prints that scene's `f_px`, the field of view it implies, and `Z_c`. Pass `--convergence 4` (or type meters in the window) for a fixed screen distance. Depth Pro 2 supplies `f_px`. Other metric models use the horizontal field of view, default 60 degrees, unless `--focal-px` is set. Depth is clipped to a sane range before the division. Disparity is then clipped to the comfort limit, default 2.5 percent of the frame width.
+
+A fixed screen at 2 m makes a far shot look like a doubled flat picture. People standing at about 12 m are already past the comfort clamp, so every pixel gets the same shift. `auto` puts that nearer subject on the screen and lets the background recede.
+
+True 65 mm on a wide shot is often milder than Video Depth Anything. VDA stretches relative depth across the whole comfort range, so it spends the full parallax budget. A metric model spends the parallax the distances justify: a bridge and its background a few meters apart, tens of meters from the camera, are a handful of pixels at 65 mm. Raise the depth boost when you want more pop. `--depth-boost` is the same control as `--strength`. 1.0 is 65 mm and 2.0 is 130 mm.
+
+Depth Pro 2's focal estimate can be very long (one 1920-wide shot reported about 7750 px, roughly a 14 degree field). With `auto`, disparity is independent of that estimate, because both `Z` and `Z_c` scale with `f_px`. The mild look is the 65 mm baseline. A fixed screen distance in meters does use the focal estimate, so check the logged focal length when you type one.
 
 iw3's warp does not take disparity in pixels. With its convergence held at 0.5, a full left-right shift of `d` pixels is the normalized depth
 
@@ -80,7 +89,7 @@ depth = 0.5 + d / (divergence * 0.01 * max(height, width))
 
 `divergence` is chosen so that comfort limit lands on depth 0 and depth 1, then capped at the value that stereo method was trained for. `row_flow_v3` was trained up to 5. On a landscape frame the 2.5 percent clamp is exactly that cap. The same capped value is what iw3 receives, so the clamp and the warp agree. The mapper is forced to `none`. iw3 would otherwise run a metric model through its `div_6` curve and undo the linear disparity.
 
-Relative models keep iw3's divergence (default 2) and convergence (default 0.5, in the 0 to 1 range). Flicker smoothing (`--ema-normalize`) stays on for those and stays off for true baseline, because a running min/max would throw away the metric scale. Scene-cut detection stays on for both, and a cut resets Depth Pro 2's clip and its locked focal length.
+Relative models keep iw3's divergence (default 2) and convergence (default 0.5, in the 0 to 1 range). Flicker smoothing (`--ema-normalize`) stays on for those and stays off for true baseline, because a running min/max would throw away the metric scale. Scene-cut detection stays on for both. A cut resets Depth Pro 2's clip, its locked focal length, and the automatic screen distance.
 
 Depth Pro 2 video uses its buffered mode: 16-frame clips overlapping by 4. Overlaps are cross-faded in inverse depth with the ramp that leaves the endpoints out, then converted to meters with the focal length locked for that shot. The first clip estimates the focal length unless you passed one in.
 
@@ -93,9 +102,9 @@ Depth Pro 2 video uses its buffered mode: 16-frame clips overlapping by 4. Overl
 | Full top-bottom | `_Full_TB.mp4` |
 | Half top-bottom | `_Half_TB.mp4` |
 
-A preview inserts `_preview` before the suffix, and the still is the same name with `.png`. Full SBS is the token DeoVR, Skybox, and Pigasus detect. Half SBS does not use `LRF`, because those players treat `LRF` as full width. Characters that Samba rejects are replaced.
+A preview inserts `_preview` before the suffix, and the still is the same name with `.png`. Full SBS is the token DeoVR, Skybox, and Pigasus detect. Half SBS does not use `LRF`, because those players treat `LRF` as full width. Characters that Samba rejects are replaced, including a colon in the title. The colon is not treated as a Windows drive letter, so `a:b.mp4` stays `a_b_LRF_Full_SBS.mp4`.
 
-After iw3 writes the video, Mono2VR copies the source audio packets onto it. If that remux fails, the file keeps whatever audio iw3 wrote and the log says so.
+After iw3 writes the video, Mono2VR copies the source audio packets onto it. A preview, or a convert that starts at `--start-time`, keeps only the audio that covers the frames actually written. iw3 starts at the keyframe at or before `--start-time`, and the audio starts there too, not at the requested clock time and not at the beginning of the file. A full convert with no start time still copies the whole soundtrack. If that remux fails, the file keeps whatever audio iw3 wrote and the log says so.
 
 Codecs: `libx264` (default, CRF 18), `libx265`, `h264_nvenc`, `hevc_nvenc`. Frame rate is capped at 120 so a 60 fps source is not dropped to 30.
 
@@ -119,16 +128,17 @@ From the setup venv, the same command is printed at the end of `scripts\setup.ps
 
 ## What to verify on the RTX 5090
 
-These cannot be checked in a CPU-only environment:
+Already checked on Windows 11, Python 3.14.5, torch 2.11.0+cu128, RTX 5090: Depth Pro 2 installs, `DP2_S` and `DP2_H` run in bf16, `h264_nvenc` and `hevc_nvenc` produce a file, the SBS name and AAC passthrough match, and a scene cut resets depth and focal length.
 
-1. `pip install -e third_party/ml-depth-pro-2` completes on Windows. Upstream does not document that platform.
-2. A short `DP2_S` forward in bf16 on sm_120, then `DP2_H` if you want the paper's default. The first run also downloads the focal-length head.
-3. `h264_nvenc` or `hevc_nvenc` produces a file the headset plays.
-4. With `Z_c` at 2 m, a person standing about 2 m from the camera sits on the screen. Depth Pro 2 estimates focal length. ZoeDepth and Video Depth Anything metric use the 60 degree fallback, so their scale needs a look.
+Still worth a look after this change, on a real shot rather than the synthetic CPU clips:
+
+1. `auto` screen distance. A far subject (people around 12 m, screen previously stuck at 2 m) should sit near the screen instead of as a doubled flat picture. The log line `Scene N: f_px=…, Z_c=… m (auto)` should change at each cut and stay put inside the shot.
+2. A 5 s preview of a longer file should have about 5 s of audio, including the keyframe iw3 adds before `--start-time`, not the whole soundtrack.
+3. Depth boost above 1 on a wide shot. 1.0 is the true 65 mm and will look milder than `VDA_S`. The logged focal length can be several thousand pixels; with `auto` that does not itself flatten the stereo.
+4. `.\scripts\run-cli.ps1 -i clip.mp4 -o out --backend DP2_S` from PowerShell, and a title that contains a colon.
 5. `row_flow_v3` and `forward_fill` should agree while divergence stays at or below 5. The learned warp was trained to copy the pixel warp inside that range, and it is still an approximation.
 6. A phone video with a rotation tag. The size used for the baseline and the size iw3 warps should match. A squashed result means the display matrix and the warp disagreed.
-7. A hard cut should not carry the previous shot's depth or focal length.
-8. The output audio should be the source audio. A mismatch means the remux fell back to iw3's encoder; the log will say so.
+7. ZoeDepth and Video Depth Anything metric use the 60 degree focal fallback, so their scale needs a look. A hard cut should not carry the previous shot's depth, focal length, or screen distance.
 
 ## Roadmap
 

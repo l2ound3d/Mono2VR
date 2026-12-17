@@ -21,6 +21,13 @@ def test_smb_characters_are_replaced():
     assert make_output_name('a:b*c?.mp4', "full_sbs") == "a_b_c__LRF_Full_SBS.mp4"
 
 
+def test_colon_in_the_title_is_kept():
+    # On Windows, Path("a:b.mp4").stem is "b" because "a:" is read as a drive.
+    assert make_output_name("a:b.mp4", "full_sbs") == "a_b_LRF_Full_SBS.mp4"
+    assert make_output_name(r"D:\clips\a:b.mp4", "half_sbs") == "a_b_Half_SBS.mp4"
+    assert make_output_name("D:/clips/film.mp4", "full_sbs") == "film_LRF_Full_SBS.mp4"
+
+
 def test_unknown_layout():
     with pytest.raises(ValueError):
         make_output_name("clip.mp4", "anaglyph")
