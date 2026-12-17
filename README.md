@@ -16,8 +16,8 @@ The target machine is Windows 11 with an RTX 5090 (Blackwell, sm_120). PyTorch h
 Python 3.11 or newer is required. The setup script prefers 3.12 when the `py` launcher has it; 3.14.5 worked on the RTX 5090 machine. The script creates a virtual environment and puts every cache under a folder you choose. The default is `.local` inside the project: the venv, model weights, Hugging Face and torch caches, and temp files. If the project itself is on the Windows system drive, pass `-LocalRoot` on another drive. The script refuses to create those caches on the system drive.
 
 ```powershell
-git clone --recurse-submodules https://origin.cursor.com/git/l2ound3d/tmp-8b815d4c791c6145.git
-cd tmp-8b815d4c791c6145
+git clone --recurse-submodules https://github.com/l2ound3d/Mono2VR.git
+cd Mono2VR
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -LocalRoot D:\mono2vr-local
 ```
 
