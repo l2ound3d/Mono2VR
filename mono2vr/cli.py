@@ -7,7 +7,7 @@ import logging
 import sys
 
 from mono2vr.backends import BACKENDS, DEFAULT_BACKEND
-from mono2vr.job import DEFAULT_METHOD, Job, parse_convergence
+from mono2vr.job import DEFAULT_CODEC, DEFAULT_METHOD, DEFAULT_PIX_FMT, Job, parse_convergence
 from mono2vr.naming import LAYOUTS
 from mono2vr.paths import apply_local_env
 
@@ -54,7 +54,11 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("both", "right", "left"),
         help="Which eye to synthesize. Default: both.",
     )
-    parser.add_argument("--pix-fmt", default="yuv420p", help="Output pixel format. Default: yuv420p.")
+    parser.add_argument(
+        "--pix-fmt",
+        default=DEFAULT_PIX_FMT,
+        help=f"Pixel format. Default: {DEFAULT_PIX_FMT} (8-bit). yuv420p10le is 10-bit HEVC Main 10.",
+    )
     parser.add_argument(
         "--baseline-mode",
         default="auto",
@@ -97,7 +101,15 @@ def build_parser() -> argparse.ArgumentParser:
     ema.add_argument("--ema", dest="ema", action="store_true")
     ema.add_argument("--no-ema", dest="ema", action="store_false")
     parser.set_defaults(ema=None)
-    parser.add_argument("--codec", default="libx264", help="Video codec. nvenc presets use p5. Default: libx264.")
+    parser.add_argument(
+        "--codec",
+        default=DEFAULT_CODEC,
+        help=(
+            f"Video encoder. Default: {DEFAULT_CODEC}. "
+            "Falls back to libx264 when hevc_nvenc is missing. "
+            "nvenc presets use p5."
+        ),
+    )
     parser.add_argument("--crf", type=int, default=18)
     parser.add_argument("--max-fps", type=float, default=120.0, help="Do not drop 60 fps sources. Default: 120.")
     parser.add_argument("--gpu", type=int, default=0, help="GPU index. -1 is the CPU.")

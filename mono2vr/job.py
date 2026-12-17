@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -13,6 +14,13 @@ VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v", ".ts", ".m2
 # row_flow_v3 copies a ghost of the foreground into one eye and smears edges.
 # forward_inpaint with iw3's light_inpaint_v1 fills those holes instead.
 DEFAULT_METHOD = "forward_inpaint"
+# HEVC NVENC on the RTX 5090. yuv420p stays the default so players that only
+# accept 8-bit still open the file. yuv420p10le is the 10-bit choice.
+DEFAULT_CODEC = "hevc_nvenc"
+FALLBACK_CODEC = "libx264"
+DEFAULT_PIX_FMT = "yuv420p"
+
+logger = logging.getLogger("mono2vr")
 
 
 @dataclass
@@ -26,7 +34,7 @@ class Job:
     mask_inner_dilation: int = 0
     mask_outer_dilation: int = 0
     synthetic_view: str = "both"
-    pix_fmt: str = "yuv420p"
+    pix_fmt: str = DEFAULT_PIX_FMT
     baseline_mode: str = "auto"
     strength: float | None = None
     convergence: float | None = None
@@ -38,7 +46,7 @@ class Job:
     overlap: int = 4
     scene_detect: bool = True
     ema: bool | None = None
-    codec: str = "libx264"
+    codec: str = DEFAULT_CODEC
     crf: int = 18
     max_fps: float = 120.0
     gpu: int = 0
@@ -60,6 +68,32 @@ def parse_convergence(text: str | None) -> float | None:
         return float(stripped)
     except ValueError as exc:
         raise ValueError("Convergence must be 'auto' or a number.") from exc
+
+
+def hevc_nvenc_available() -> bool:
+    """True when this FFmpeg build lists the hevc_nvenc encoder."""
+    try:
+        import av
+    except ImportError:
+        return False
+    available = getattr(av.codec, "codecs_available", ())
+    return "hevc_nvenc" in available
+
+
+def resolve_codec(codec: str) -> str:
+    """Use hevc_nvenc when FFmpeg has it. Otherwise use libx264.
+
+    Any other codec is left as given, including an explicit libx264 or libx265.
+    """
+    if codec != DEFAULT_CODEC:
+        return codec
+    if hevc_nvenc_available():
+        return codec
+    logger.warning(
+        "hevc_nvenc is not available in this FFmpeg build. Using libx264. "
+        "Pass --codec with another encoder to keep that choice."
+    )
+    return FALLBACK_CODEC
 
 
 def resolve_job(job: Job) -> Job:
@@ -91,6 +125,7 @@ def resolve_job(job: Job) -> Job:
         strength=float(strength),
         convergence=None if convergence is None else float(convergence),
         ema=bool(ema),
+        codec=resolve_codec(job.codec),
     )
 
 

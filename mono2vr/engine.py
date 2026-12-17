@@ -54,7 +54,15 @@ def convert(job: Job, progress=None, stop_event=None) -> list[Path]:
 
 
 def _log_job(job: Job) -> None:
-    logger.info("Backend %s, %s mode, layout %s, method %s", job.backend, job.baseline_mode, job.layout, job.method)
+    logger.info(
+        "Backend %s, %s mode, layout %s, method %s, encoder %s, %s",
+        job.backend,
+        job.baseline_mode,
+        job.layout,
+        job.method,
+        job.codec,
+        job.pix_fmt,
+    )
     if job.baseline_mode == "true":
         screen = "auto" if job.convergence is None else f"{job.convergence:.2f} m"
         logger.info(
@@ -181,6 +189,10 @@ def _fill_args(args, job: Job, settings: BaselineSettings, video: Path, output: 
     args.max_fps = job.max_fps
     args.crf = job.crf
     args.video_codec = job.codec
+    # NVENC preset p5. Software encoders keep the medium x264/x265 preset.
+    # batch_size and compile stay at iw3's parser defaults (batch size 2,
+    # compile off). DP2_S, VDA_S, and forward_inpaint do not use a larger
+    # batch, and Depth Pro 2's compile() does nothing on Windows without Triton.
     args.preset = "p5" if "nvenc" in job.codec else "medium"
     args.inpaint_model = job.inpaint_model
     args.mask_inner_dilation = job.mask_inner_dilation

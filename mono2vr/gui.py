@@ -8,7 +8,7 @@ import threading
 from pathlib import Path
 
 from mono2vr.backends import BACKENDS, DEFAULT_BACKEND, get_backend
-from mono2vr.job import DEFAULT_METHOD, Job, parse_convergence
+from mono2vr.job import DEFAULT_CODEC, DEFAULT_METHOD, DEFAULT_PIX_FMT, Job, parse_convergence
 from mono2vr.naming import LAYOUTS
 
 logger = logging.getLogger("mono2vr")
@@ -21,7 +21,8 @@ _LAYOUT_LABELS = {
 }
 # mlbw_l2_inpaint is omitted: it draws vertical stripes in this setup.
 _METHODS = ("forward_inpaint", "row_flow_v3", "mlbw_l2", "forward_fill")
-_CODECS = ("libx264", "libx265", "h264_nvenc", "hevc_nvenc")
+_CODECS = ("hevc_nvenc", "libx264", "libx265")
+_PIX_FMTS = ("yuv420p", "yuv420p10le")
 
 
 def main() -> None:
@@ -30,8 +31,8 @@ def main() -> None:
 
     root = tk.Tk()
     root.title("Mono2VR")
-    root.geometry("920x820")
-    root.minsize(760, 640)
+    root.geometry("920x860")
+    root.minsize(760, 680)
     style = ttk.Style(root)
     if "clam" in style.theme_names():
         style.theme_use("clam")
@@ -58,7 +59,8 @@ class App:
         self.custom_var = tk.StringVar()
         self.method_var = tk.StringVar(value=DEFAULT_METHOD)
         self.layout_var = tk.StringVar(value="full_sbs")
-        self.codec_var = tk.StringVar(value="libx264")
+        self.codec_var = tk.StringVar(value=DEFAULT_CODEC)
+        self.pix_fmt_var = tk.StringVar(value=DEFAULT_PIX_FMT)
         self.strength_var = tk.StringVar(value="1.0")
         self.convergence_var = tk.StringVar(value="auto")
         self.fov_var = tk.StringVar(value="60")
@@ -102,8 +104,6 @@ class App:
             state="readonly",
             width=12,
         ).pack(side="left")
-        ttk.Label(options, text="Codec").pack(side="left", padx=(16, 4))
-        ttk.Combobox(options, textvariable=self.codec_var, values=_CODECS, state="readonly", width=14).pack(side="left")
 
         self.strength_label = ttk.Label(frame, text="Depth boost (1 = 65 mm)")
         self.strength_label.grid(row=6, column=0, sticky="w", **pad)
@@ -129,15 +129,23 @@ class App:
         ttk.Label(extra, text="Max fps").pack(side="left", padx=(16, 4))
         ttk.Spinbox(extra, textvariable=self.fps_var, from_=1, to=240, increment=1, width=6).pack(side="left")
 
+        encode = ttk.Frame(frame)
+        encode.grid(row=9, column=0, columnspan=4, sticky="ew")
+        ttk.Label(encode, text="Encoder").pack(side="left", padx=(8, 4))
+        ttk.Combobox(encode, textvariable=self.codec_var, values=_CODECS, state="readonly", width=14).pack(side="left")
+        ttk.Label(encode, text="Color depth").pack(side="left", padx=(16, 4))
+        ttk.Combobox(encode, textvariable=self.pix_fmt_var, values=_PIX_FMTS, state="readonly", width=14).pack(side="left")
+        ttk.Label(encode, text="8-bit yuv420p, or 10-bit yuv420p10le").pack(side="left", padx=(12, 4))
+
         checks = ttk.Frame(frame)
-        checks.grid(row=9, column=0, columnspan=4, sticky="w")
+        checks.grid(row=10, column=0, columnspan=4, sticky="w")
         ttk.Checkbutton(checks, text="Scene cuts", variable=self.scene_var).pack(side="left", padx=8)
         self.ema_check = ttk.Checkbutton(checks, text="Flicker smoothing (relative depth)", variable=self.ema_var)
         self.ema_check.pack(side="left", padx=8)
         ttk.Checkbutton(checks, text="Low VRAM", variable=self.low_vram_var).pack(side="left", padx=8)
 
         buttons = ttk.Frame(frame)
-        buttons.grid(row=10, column=0, columnspan=4, sticky="w", pady=8)
+        buttons.grid(row=11, column=0, columnspan=4, sticky="w", pady=8)
         self.preview_button = ttk.Button(buttons, text="Preview 5 s", command=lambda: self._start(preview_seconds=5))
         self.preview_button.pack(side="left", padx=8)
         self.frame_button = ttk.Button(buttons, text="Preview frame", command=lambda: self._start(preview_frame=True))
@@ -148,14 +156,14 @@ class App:
         self.stop_button.pack(side="left", padx=4)
 
         self.progress = ttk.Progressbar(frame, mode="determinate")
-        self.progress.grid(row=11, column=0, columnspan=4, sticky="ew", padx=8, pady=4)
-        ttk.Label(frame, textvariable=self.status_var).grid(row=12, column=0, columnspan=4, sticky="w", padx=8)
+        self.progress.grid(row=12, column=0, columnspan=4, sticky="ew", padx=8, pady=4)
+        ttk.Label(frame, textvariable=self.status_var).grid(row=13, column=0, columnspan=4, sticky="w", padx=8)
 
         self.log = tk.Text(frame, height=10, wrap="word")
-        self.log.grid(row=13, column=0, columnspan=4, sticky="nsew", padx=8, pady=4)
-        frame.rowconfigure(13, weight=1)
+        self.log.grid(row=14, column=0, columnspan=4, sticky="nsew", padx=8, pady=4)
+        frame.rowconfigure(14, weight=1)
         self.preview = ttk.Label(frame)
-        self.preview.grid(row=14, column=0, columnspan=4, sticky="w", padx=8, pady=4)
+        self.preview.grid(row=15, column=0, columnspan=4, sticky="w", padx=8, pady=4)
 
         self._sync_backend()
         self.root.after(100, self._poll)
@@ -232,6 +240,7 @@ class App:
             scene_detect=bool(self.scene_var.get()),
             ema=bool(self.ema_var.get()),
             codec=self.codec_var.get(),
+            pix_fmt=self.pix_fmt_var.get(),
             max_fps=float(self.fps_var.get()),
             low_vram=bool(self.low_vram_var.get()),
             preview_seconds=preview_seconds,

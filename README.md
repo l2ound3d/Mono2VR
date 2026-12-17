@@ -38,7 +38,7 @@ Depth Pro 2's own install notes cover Linux and Apple silicon. On the RTX 5090 m
 
 ## Window and command line
 
-The window asks for an input video (or a folder), an output folder, a depth backend, depth boost, screen distance, a layout, and a codec. Full SBS is the default. The depth backend starts on `DP2_S`. Preview 5 s encodes the opening five seconds and keeps only that much of the soundtrack. Preview frame encodes about a second, long enough for one Depth Pro 2 clip, and saves a PNG of the first stereo frame. Convert encodes the whole file. Stop sets the event iw3 watches.
+The window asks for an input video (or a folder), an output folder, a depth backend, depth boost, screen distance, a layout, an encoder, and a color depth. Full SBS is the default. The encoder starts on `hevc_nvenc` and the color depth on 8-bit `yuv420p`. `yuv420p10le` is the 10-bit choice. The depth backend starts on `DP2_S`. Preview 5 s encodes the opening five seconds and keeps only that much of the soundtrack. Preview frame encodes about a second, long enough for one Depth Pro 2 clip, and saves a PNG of the first stereo frame. Convert encodes the whole file. Stop sets the event iw3 watches.
 
 ```text
 python -m mono2vr
@@ -65,7 +65,7 @@ iw3 currently ships Depth Anything 3 mono as a relative model, not a metric chec
 
 `forward_inpaint` is the default stereo method. On an RTX 5090, `row_flow_v3` blends a ghost copy of the foreground into one eye and smears edges around people. `forward_inpaint` with iw3's `light_inpaint_v1` fills those holes. It costs about 20 percent more render time. Any other iw3 method string is accepted on the command line. The window offers `forward_inpaint`, `row_flow_v3`, `mlbw_l2`, and `forward_fill`. `mlbw_l2_inpaint` is left out of the window because it draws vertical stripes in this setup.
 
-`--inpaint-model` defaults to unset, which is `light_inpaint_v1` inside iw3. `--mask-inner-dilation` and `--mask-outer-dilation` default to 0, `--synthetic-view` defaults to `both`, and `--pix-fmt` defaults to `yuv420p`.
+`--inpaint-model` defaults to unset, which is `light_inpaint_v1` inside iw3. `--mask-inner-dilation` and `--mask-outer-dilation` default to 0, `--synthetic-view` defaults to `both`, and `--pix-fmt` defaults to `yuv420p`. The window's color control offers `yuv420p` and `yuv420p10le`.
 
 ## True baseline
 
@@ -108,7 +108,11 @@ A preview inserts `_preview` before the suffix, and the still is the same name w
 
 After iw3 writes the video, Mono2VR copies the source audio packets onto it. A preview, or a convert that starts at `--start-time`, keeps only the audio that covers the frames actually written. iw3 starts at the keyframe at or before `--start-time`, and the audio starts there too, not at the requested clock time and not at the beginning of the file. A full convert with no start time still copies the whole soundtrack. If that remux fails, the file keeps whatever audio iw3 wrote and the log says so.
 
-Codecs: `libx264` (default, CRF 18), `libx265`, `h264_nvenc`, `hevc_nvenc`. Frame rate is capped at 120 so a 60 fps source is not dropped to 30.
+The default encoder is `hevc_nvenc` (NVENC preset `p5`, CRF 18, pixel format `yuv420p`). If this FFmpeg build has no `hevc_nvenc`, Mono2VR logs a warning and uses `libx264`. `--codec libx265`, `--codec libx264`, and any other explicit encoder stay as typed. The window lists `hevc_nvenc`, `libx264`, and `libx265`.
+
+`yuv420p` is 8-bit and plays on current headsets. `yuv420p10le` is 10-bit. iw3 maps `yuv420p` to `nv12` and `yuv420p10le` to `p010le` for `hevc_nvenc`. On an RTX 5090 those mapped streams were valid HEVC Main and Main 10 MP4s up to 7680×2160 (4K full SBS).
+
+Batch size stays at iw3's default of 2, and `--compile` is not exposed. `DP2_S`, `VDA_S`, and `forward_inpaint` do not use a larger batch: depth streams one frame at a time and the inpaint model uses a fixed sequence. On Windows without Triton, iw3 skips compile, and `DepthPro2Model.compile()` does nothing. Frame rate is capped at 120 so a 60 fps source is not dropped to 30.
 
 ## Licenses
 
@@ -130,7 +134,7 @@ From the setup venv, the same command is printed at the end of `scripts\setup.ps
 
 ## What to verify on the RTX 5090
 
-Already checked on Windows 11, Python 3.14.5, torch 2.11.0+cu128, RTX 5090: Depth Pro 2 installs, `DP2_S` and `DP2_H` run in bf16, `h264_nvenc` and `hevc_nvenc` produce a file, the SBS name and AAC passthrough match, and a scene cut resets depth and focal length.
+Already checked on Windows 11, Python 3.14.5, torch 2.11.0+cu128, RTX 5090: Depth Pro 2 installs, `DP2_S` and `DP2_H` run in bf16, `hevc_nvenc` writes HEVC Main (`yuv420p` → `nv12`) and Main 10 (`yuv420p10le` → `p010le`) up to 7680×2160, the SBS name and AAC passthrough match, and a scene cut resets depth and focal length. `DP2_S`, `VDA_S`, and `forward_inpaint` ignore iw3's batch size, and `--compile` is skipped on Windows without Triton.
 
 Still worth a look after this change, on a real shot rather than the synthetic CPU clips:
 
