@@ -38,7 +38,7 @@ Depth Pro 2's own install notes cover Linux and Apple silicon. On the RTX 5090 m
 
 ## Window and command line
 
-The window opens on an empty drop stage. Drop videos or folders anywhere on it, or use Add Videos or Folder. Folders are scanned recursively for MP4, MOV, MKV, AVI, WEBM, and M4V. The queue converts one clip at a time on a background thread, so the window stays responsive and more files can be dropped while a convert is running. Depth Boost runs from 0.25× to 3.0× and starts at 1.0×, which is the 65 mm baseline. Quality is Fast (`VDA_S`), Balanced (`DP2_S`, the default), or Max (`DP2_H`). Preview 5s writes a five-second stereo preview of the selected clip and loads it into the stage. Convert Queue runs every clip that is still waiting, and the same button becomes Cancel while a job is running. Advanced Settings stays collapsed. Its summary line starts as `HEVC NVENC · 8-bit · 1080p cap · Full SBS · AI Inpaint`. Opening it shows the depth backend, stereo method, encoder, color depth, depth cap, layout, and the convergence controls. Full SBS, `hevc_nvenc`, 8-bit `yuv420p`, and `DP2_S` are still the defaults. Preview frame remains on the command line: it encodes about a second and saves a PNG of the first stereo frame.
+The window opens on an empty drop stage. Drop videos or folders anywhere on it, or use Add Videos or Folder. Folders are scanned recursively for MP4, MOV, MKV, AVI, WEBM, and M4V. The queue converts one clip at a time on a background thread, so the window stays responsive and more files can be dropped while a convert is running. Converted files are written to the `output` folder next to the app. Set `MONO2VR_OUTPUT_DIR` to choose another folder. The preview stage fits the whole frame, including both eyes of a full side-by-side picture. Depth Boost runs from 0.25× to 3.0× and starts at 1.0×, which is the 65 mm baseline. Quality is Fast (`VDA_S`), Balanced (`DP2_S`, the default), or Max (`DP2_H`). Preview 5s writes a five-second stereo preview of the selected clip and loads it into the stage. Convert Queue runs every clip that is still waiting, and the same button becomes Cancel while a job is running. Advanced Settings stays collapsed. Its summary line starts as `HEVC NVENC · 8-bit · 1080p cap · Full SBS · AI Inpaint`. Opening it shows the depth backend, stereo method, encoder, color depth, depth cap, layout, and the convergence controls. Full SBS, `hevc_nvenc`, 8-bit `yuv420p`, and `DP2_S` are still the defaults. Preview frame remains on the command line: it encodes about a second and saves a PNG of the first stereo frame.
 
 ```text
 python -m mono2vr
@@ -49,7 +49,17 @@ python -m mono2vr.cli -i film.mp4 -o out --backend VDA_S --strength 2.5 --conver
 python -m mono2vr.cli -i film.mp4 -o out --backend DP2_S --depth-boost 2 --convergence 4
 ```
 
-On Windows, prefer `scripts\run-cli.ps1` and `Mono2VR.bat` so the project venv is the one that runs.
+On Windows, prefer `scripts\run-cli.ps1` and `Mono2VR.bat` so the project venv is the one that runs. `Mono2VR.bat` opens `Mono2VR.exe` when the native window has been built, and otherwise opens the Tkinter window.
+
+## Desktop window
+
+The native window is a Tauri 2 shell in `desktop/src-tauri` with a static page in `desktop/ui`. Building it does not need Node. On Windows:
+
+```powershell
+.\scripts\build-desktop.ps1
+```
+
+That script keeps the Cargo registry, the build output, and temp files under the project `.local` folder (never the system drive) and copies `Mono2VR.exe` next to `Mono2VR.bat`. It needs Rust 1.89 or newer. The window starts `.local\venv\Scripts\python.exe -m mono2vr.bridge`, which probes the GPU, reads clip metadata, writes thumbnails under `.local\tmp\thumbs`, and runs Preview 5s and the queue with JSON progress lines. The Tkinter window and the CLI stay as they are.
 
 Built-in backends:
 
@@ -65,7 +75,9 @@ iw3 currently ships Depth Anything 3 mono as a relative model, not a metric chec
 
 `forward_inpaint` is the default stereo method. On an RTX 5090, `row_flow_v3` blends a ghost copy of the foreground into one eye and smears edges around people. `forward_inpaint` with iw3's `light_inpaint_v1` fills those holes. It costs about 20 percent more render time. Any other iw3 method string is accepted on the command line. The window offers `forward_inpaint`, `row_flow_v3`, `mlbw_l2`, and `forward_fill`. `mlbw_l2_inpaint` is left out of the window because it draws vertical stripes in this setup.
 
-`--inpaint-model` defaults to unset, which is `light_inpaint_v1` inside iw3. `--mask-inner-dilation` and `--mask-outer-dilation` default to 0, `--synthetic-view` defaults to `both`, and `--pix-fmt` defaults to `yuv420p`. The window's color control offers `yuv420p` and `yuv420p10le`.
+`--inpaint-model` defaults to unset, which is `light_inpaint_v1` inside iw3. `--synthetic-view` defaults to `both`, and `--pix-fmt` defaults to `yuv420p`. The window's color control offers `yuv420p` and `yuv420p10le`.
+
+`forward_inpaint` uses a cleaner mask. `--inpaint-mask-dilation` (default 2) is the outer dilation passed to iw3, so the hole grows 2 px past the jagged foreground fringe before the fill. `--inpaint-mask-feather` (default 2) blends that fill back over the warped frame: alpha stays 1 inside the dilated hole and falls off across 2 px outside it. Pass 0 to turn either one off. The same path runs for a 5 second preview and a full convert. `--mask-inner-dilation` and `--mask-outer-dilation` still default to 0; for any method other than `forward_inpaint`, `--mask-outer-dilation` is what iw3 receives.
 
 ## True baseline
 

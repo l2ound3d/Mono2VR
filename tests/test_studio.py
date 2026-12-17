@@ -4,13 +4,15 @@ from pathlib import Path
 
 import pytest
 
-from mono2vr.preview_media import anaglyph
+from mono2vr.paths import project_root
+from mono2vr.preview_media import STAGE_RGB, anaglyph
 from mono2vr.studio import (
     QUALITY_BACKENDS,
     BatchQueue,
     QueueItem,
     advanced_summary,
     collect_videos,
+    default_output_dir,
     format_boost,
     format_item_detail,
     format_output_chip,
@@ -135,6 +137,41 @@ def test_quality_summary_boost_and_output_size():
     assert format_item_detail(waiting, "full_sbs", "hevc_nvenc") == "4K → Full SBS HEVC · Waiting"
 
 
+def test_default_output_dir_is_beside_the_app(monkeypatch, tmp_path):
+    monkeypatch.delenv("MONO2VR_OUTPUT_DIR", raising=False)
+    folder = default_output_dir()
+    assert folder == project_root() / "output"
+    assert "Users" not in folder.parts
+    custom = tmp_path / "renders"
+    monkeypatch.setenv("MONO2VR_OUTPUT_DIR", str(custom))
+    assert default_output_dir() == custom
+    monkeypatch.setenv("MONO2VR_OUTPUT_DIR", "  ")
+    assert default_output_dir() == project_root() / "output"
+
+
+def test_preview_contains_the_whole_frame_instead_of_cropping_it():
+    from PIL import Image
+
+    from mono2vr.preview_media import contain
+
+    wide = Image.new("RGB", (100, 40), (240, 10, 10))
+    fitted = contain(wide, 50, 50)
+    assert fitted.size == (50, 50)
+    # 100×40 into 50×50 scales by 0.5, so the frame is 50×20 with bars above and below.
+    assert fitted.getpixel((25, 0)) == STAGE_RGB
+    assert fitted.getpixel((25, 49)) == STAGE_RGB
+    assert fitted.getpixel((0, 25)) == (240, 10, 10)
+    assert fitted.getpixel((49, 25)) == (240, 10, 10)
+
+    tall = Image.new("RGB", (40, 100), (10, 180, 20))
+    fitted = contain(tall, 80, 50)
+    assert fitted.size == (80, 50)
+    assert fitted.getpixel((0, 25)) == STAGE_RGB
+    assert fitted.getpixel((79, 25)) == STAGE_RGB
+    assert fitted.getpixel((40, 0)) == (10, 180, 20)
+    assert fitted.getpixel((40, 49)) == (10, 180, 20)
+
+
 def test_gpu_label_and_reveal_target(tmp_path):
     assert short_gpu_name("NVIDIA GeForce RTX 5090") == "RTX 5090"
     assert gpu_status_text("NVIDIA GeForce RTX 5090", False) == "RTX 5090 · Ready"
@@ -186,6 +223,15 @@ def test_read_frame_returns_the_requested_moment(tmp_path):
     image = read_frame(path, 0)
     assert image.size == (32, 16)
     assert image.getpixel((0, 0))[0] < 30
+
+    from mono2vr.preview_media import prepare_preview_frame
+
+    # 32×16 inside a square stage keeps the whole frame and letterboxes it.
+    preview = prepare_preview_frame(path, 0, "Original", (64, 64), False)
+    assert preview.size == (64, 64)
+    assert preview.getpixel((32, 1))[:3] == STAGE_RGB
+    assert preview.getpixel((32, 32))[3] == 255
+    assert preview.getpixel((32, 32))[:3] != STAGE_RGB
 
 
 def test_window_switches_between_empty_and_active_states(tmp_path):
@@ -278,6 +324,161 @@ def test_window_switches_between_empty_and_active_states(tmp_path):
         assert str(app.convert_button["state"]) == "disabled"
     finally:
         root.destroy()
+
+
+def test_expanded_settings_fit_and_the_queue_scrolls_by_whole_rows(tmp_path, monkeypatch):
+    av = pytest.importorskip("av")
+    import numpy as np
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, ttk
+
+    from mono2vr.gui import App
+
+    monkeypatch.delenv("MONO2VR_OUTPUT_DIR", raising=False)
+    for index in range(6):
+        _write_color_clip(av, np, tmp_path / f"clip_{index}.mp4", index)
+
+    root = tk.Tk()
+    try:
+        root.geometry("1180x960")
+        app = App(root, tk, ttk, filedialog, messagebox)
+        assert Path(app.output_var.get()) == project_root() / "output"
+        app.add_paths([tmp_path])
+        root.update()
+        assert len(app.batch.snapshot()) == 6
+        assert app.log.winfo_manager() == ""
+
+        for geometry in ("1180x960", "1040x760"):
+            for opened in (False, True):
+                root.geometry(geometry)
+                root.update()
+                if app.advanced_open != opened:
+                    app.toggle_advanced()
+                else:
+                    app._fit_layout()
+                root.update()
+                assert app.advanced_open is opened
+                assert root.winfo_width() == int(geometry.split("x")[0])
+                assert root.winfo_height() == int(geometry.split("x")[1])
+                _assert_window_contains(root, app.bottom)
+                _assert_window_contains(root, app.controls)
+                _assert_window_contains(root, app.queue_panel)
+                _assert_window_contains(root, app.stage_slot)
+                if opened:
+                    _assert_tree_contains(root, app.advanced_body)
+                    _assert_text_fits(app.advanced_body)
+                    _assert_text_fits(app.advanced)
+                    _assert_text_fits(app.folder)
+                    assert app.note.winfo_ismapped()
+                    assert app.log.winfo_manager() == ""
+                    assert "Depth backend" in _label_texts(app.advanced_body)
+                    assert "Focal px" in _label_texts(app.advanced_body)
+                    assert "Other iw3 model" in _label_texts(app.advanced_body)
+                _assert_queue_rows_are_whole(app)
+
+        assert float(app.queue_canvas.yview()[1]) < 0.999
+        assert app.queue_scroll.winfo_ismapped()
+        start = app.queue_canvas.yview()[0]
+        app._scroll_queue(1)
+        root.update_idletasks()
+        assert app.queue_canvas.yview()[0] > start
+        _assert_queue_rows_are_whole(app)
+        app._scroll_queue(-1)
+        root.update_idletasks()
+        assert app.queue_canvas.yview()[0] == pytest.approx(0, abs=0.02)
+        _assert_queue_rows_are_whole(app)
+
+        app._append("depth model loaded")
+        root.update()
+        assert int(app.log.cget("height")) == 2
+        assert app.log.winfo_ismapped()
+        _assert_tree_contains(root, app.advanced_body)
+        _assert_window_contains(root, app.log)
+        _assert_queue_rows_are_whole(app)
+    finally:
+        root.destroy()
+
+
+def _write_color_clip(av, np, path, index):
+    container = av.open(str(path), "w")
+    stream = container.add_stream("mpeg4", rate=4)
+    stream.codec_context.width = 64
+    stream.codec_context.height = 32
+    stream.codec_context.pix_fmt = "yuv420p"
+    array = np.zeros((32, 64, 3), dtype=np.uint8)
+    array[:4, :, 0] = 255
+    array[4:, :, 1] = 40 + index * 20
+    frame = av.VideoFrame.from_ndarray(array, format="rgb24")
+    for packet in stream.encode(frame):
+        container.mux(packet)
+    for packet in stream.encode(None):
+        container.mux(packet)
+    container.close()
+
+
+def _assert_window_contains(root, widget, slack=2):
+    root.update_idletasks()
+    assert widget.winfo_ismapped()
+    top = widget.winfo_rooty()
+    bottom = top + widget.winfo_height()
+    left = widget.winfo_rootx()
+    right = left + widget.winfo_width()
+    limit_top = root.winfo_rooty()
+    limit_bottom = limit_top + root.winfo_height()
+    limit_left = root.winfo_rootx()
+    limit_right = limit_left + root.winfo_width()
+    assert bottom <= limit_bottom + slack, (widget, bottom, limit_bottom)
+    assert top >= limit_top - slack, (widget, top, limit_top)
+    assert right <= limit_right + slack, (widget, right, limit_right)
+    assert left >= limit_left - slack
+
+
+def _assert_tree_contains(root, widget):
+    if not widget.winfo_ismapped():
+        return
+    if widget.winfo_width() > 1 and widget.winfo_height() > 1:
+        _assert_window_contains(root, widget)
+    for child in widget.winfo_children():
+        _assert_tree_contains(root, child)
+
+
+def _assert_text_fits(widget):
+    if not widget.winfo_ismapped():
+        return
+    kind = widget.winfo_class()
+    if kind in {"Label", "TLabel", "Checkbutton", "TCheckbutton"}:
+        text = str(widget.cget("text") or "")
+        wrap = 0
+        try:
+            wrap = int(widget.cget("wraplength"))
+        except Exception:
+            wrap = 0
+        if text and wrap <= 0:
+            # A parent that is too narrow shrinks the widget below the size it asked for.
+            assert widget.winfo_width() + 2 >= widget.winfo_reqwidth(), (
+                text,
+                widget.winfo_width(),
+                widget.winfo_reqwidth(),
+            )
+    for child in widget.winfo_children():
+        _assert_text_fits(child)
+
+
+def _assert_queue_rows_are_whole(app):
+    canvas = app.queue_canvas
+    canvas.update_idletasks()
+    view_top = canvas.winfo_rooty()
+    view_bottom = view_top + canvas.winfo_height()
+    visible = 0
+    for child in app.queue_inner.winfo_children():
+        top = child.winfo_rooty()
+        bottom = top + child.winfo_height()
+        if bottom <= view_top + 3 or top >= view_bottom - 3:
+            continue
+        visible += 1
+        assert top >= view_top - 3, (top, view_top)
+        assert bottom <= view_bottom + 3, (bottom, view_bottom, child.winfo_height())
+    assert visible >= 1
 
 
 def _label_texts(widget):

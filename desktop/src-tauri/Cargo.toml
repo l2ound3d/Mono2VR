@@ -1,0 +1,36 @@
+[package]
+name = "mono2vr-desktop"
+version = "0.1.0"
+description = "Mono2VR desktop window"
+edition = "2021"
+rust-version = "1.77"
+publish = false
+
+[[bin]]
+name = "Mono2VR"
+path = "src/main.rs"
+
+[lib]
+name = "mono2vr_desktop"
+path = "src/lib.rs"
+
+[build-dependencies]
+tauri-build = { version = "=2.6.3", features = [] }
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Tauri 2.11 is the last line whose own MSRV is 1.77. Its crates.io ranges also
+# match newer, incompatible releases, so the matching minors are pinned exactly.
+tauri = { version = "=2.11.6", features = ["protocol-asset"] }
+tauri-plugin-dialog = "=2.7.3"
+tauri-macros = "=2.6.3"
+tauri-codegen = "=2.6.3"
+tauri-runtime = "=2.11.3"
+tauri-runtime-wry = "=2.11.4"
+tauri-utils = "=2.9.3"
+tauri-plugin = "=2.5.4"
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]

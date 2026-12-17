@@ -21,6 +21,8 @@ def test_default_method_is_forward_inpaint(tmp_path):
     assert job.inpaint_model is None
     assert job.mask_inner_dilation == 0
     assert job.mask_outer_dilation == 0
+    assert job.inpaint_mask_dilation == 2
+    assert job.inpaint_mask_feather == 2
     assert job.synthetic_view == "both"
     assert job.pix_fmt == "yuv420p"
 
@@ -29,6 +31,8 @@ def test_default_method_is_forward_inpaint(tmp_path):
     assert defaults.inpaint_model is None
     assert defaults.mask_inner_dilation == 0
     assert defaults.mask_outer_dilation == 0
+    assert defaults.inpaint_mask_dilation == 2
+    assert defaults.inpaint_mask_feather == 2
     assert defaults.synthetic_view == "both"
     assert defaults.pix_fmt == "yuv420p"
     help_text = build_parser().format_help()
@@ -43,7 +47,9 @@ def test_default_method_is_forward_inpaint(tmp_path):
             output_dir=tmp_path,
             inpaint_model="light_inpaint_v1",
             mask_inner_dilation=1,
-            mask_outer_dilation=2,
+            mask_outer_dilation=7,
+            inpaint_mask_dilation=4,
+            inpaint_mask_feather=1,
             synthetic_view="right",
             pix_fmt="yuv444p",
         )
@@ -54,7 +60,7 @@ def test_default_method_is_forward_inpaint(tmp_path):
     assert args.method == "forward_inpaint"
     assert args.inpaint_model == "light_inpaint_v1"
     assert args.mask_inner_dilation == 1
-    assert args.mask_outer_dilation == 2
+    assert args.mask_outer_dilation == 4
     assert args.synthetic_view == "right"
     assert args.pix_fmt == "yuv444p"
 
@@ -69,7 +75,7 @@ def test_default_method_is_forward_inpaint(tmp_path):
     )
     assert plain.inpaint_model is None
     assert plain.mask_inner_dilation == 0
-    assert plain.mask_outer_dilation == 0
+    assert plain.mask_outer_dilation == 2
     assert plain.synthetic_view == "both"
     assert plain.pix_fmt == "yuv420p"
     assert plain.method == "forward_inpaint"

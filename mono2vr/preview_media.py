@@ -9,6 +9,9 @@ VIEW_ORIGINAL = "Original"
 VIEW_SBS = "Full SBS"
 VIEW_ANAGLYPH = "Anaglyph 3D"
 VIEWS = (VIEW_ORIGINAL, VIEW_SBS, VIEW_ANAGLYPH)
+# Letterbox color behind a frame that does not fill the stage.
+STAGE_HEX = "#0C0C0E"
+STAGE_RGB = (0x0C, 0x0C, 0x0E)
 
 
 @dataclass(frozen=True)
@@ -85,20 +88,24 @@ def anaglyph(image):
     return Image.merge("RGB", (red, green, blue))
 
 
-def cover(image, width: int, height: int):
-    """Scale and center-crop so the frame fills the stage."""
+def contain(image, width: int, height: int, background=STAGE_RGB):
+    """Scale the whole frame so it fits inside the box, centered.
+
+    Nothing is cropped. Bars in ``background`` fill the unused sides.
+    """
     from PIL import Image
 
     width = max(2, int(width))
     height = max(2, int(height))
-    scale = max(width / image.width, height / image.height)
-    resized = image.resize(
-        (max(1, int(round(image.width * scale))), max(1, int(round(image.height * scale)))),
-        Image.Resampling.BILINEAR,
-    )
-    left = max(0, (resized.width - width) // 2)
-    top = max(0, (resized.height - height) // 2)
-    return resized.crop((left, top, left + width, top + height))
+    scale = min(width / image.width, height / image.height)
+    fitted_w = max(1, min(width, int(round(image.width * scale))))
+    fitted_h = max(1, min(height, int(round(image.height * scale))))
+    resized = image.resize((fitted_w, fitted_h), Image.Resampling.BILINEAR)
+    canvas = Image.new("RGB", (width, height), background)
+    left = (width - fitted_w) // 2
+    top = (height - fitted_h) // 2
+    canvas.paste(resized, (left, top))
+    return canvas
 
 
 def with_rounded_corners(image, radius: int):
@@ -116,5 +123,5 @@ def prepare_preview_frame(path: Path, seconds: float, view: str, box: tuple[int,
     frame = read_frame(path, seconds)
     if view == VIEW_ANAGLYPH and stereo:
         frame = anaglyph(frame)
-    image = cover(frame, box[0], box[1])
+    image = contain(frame, box[0], box[1])
     return with_rounded_corners(image, 18)

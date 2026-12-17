@@ -436,7 +436,15 @@ def format_item_detail(item: QueueItem, layout: str, codec: str) -> str:
 
 
 def default_output_dir() -> Path:
-    return Path.home() / "Mono2VR" / "output"
+    """Folder converted videos are written to.
+
+    The default is ``output`` next to the app (the repo root in a checkout).
+    ``MONO2VR_OUTPUT_DIR`` replaces that folder. The user profile is not used.
+    """
+    override = os.environ.get("MONO2VR_OUTPUT_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path(__file__).resolve().parent.parent / "output"
 
 
 def short_gpu_name(name: str) -> str:

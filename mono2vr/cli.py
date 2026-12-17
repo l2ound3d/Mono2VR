@@ -10,6 +10,8 @@ from mono2vr.backends import BACKENDS, DEFAULT_BACKEND
 from mono2vr.job import (
     DEFAULT_CODEC,
     DEFAULT_DEPTH_MAX_HEIGHT,
+    DEFAULT_INPAINT_MASK_DILATION,
+    DEFAULT_INPAINT_MASK_FEATHER,
     DEFAULT_METHOD,
     DEFAULT_PIX_FMT,
     Job,
@@ -54,6 +56,24 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=0,
         help="Pixels to dilate the inpaint mask outward. Default: 0.",
+    )
+    parser.add_argument(
+        "--inpaint-mask-dilation",
+        type=int,
+        default=DEFAULT_INPAINT_MASK_DILATION,
+        help=(
+            "Pixels to expand the forward_inpaint disocclusion mask before filling. "
+            f"Default: {DEFAULT_INPAINT_MASK_DILATION}. 0 disables."
+        ),
+    )
+    parser.add_argument(
+        "--inpaint-mask-feather",
+        type=int,
+        default=DEFAULT_INPAINT_MASK_FEATHER,
+        help=(
+            "Soft blend width, in pixels, around the dilated forward_inpaint mask. "
+            f"Default: {DEFAULT_INPAINT_MASK_FEATHER}. 0 disables."
+        ),
     )
     parser.add_argument(
         "--synthetic-view",
@@ -168,6 +188,8 @@ def main(argv: list[str] | None = None) -> int:
         inpaint_model=args.inpaint_model,
         mask_inner_dilation=args.mask_inner_dilation,
         mask_outer_dilation=args.mask_outer_dilation,
+        inpaint_mask_dilation=args.inpaint_mask_dilation,
+        inpaint_mask_feather=args.inpaint_mask_feather,
         synthetic_view=args.synthetic_view,
         pix_fmt=args.pix_fmt,
         baseline_mode=args.baseline_mode,

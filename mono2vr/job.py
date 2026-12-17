@@ -21,6 +21,9 @@ FALLBACK_CODEC = "libx264"
 DEFAULT_PIX_FMT = "yuv420p"
 # Depth Pro 2 inference height. 0 and None keep the source resolution.
 DEFAULT_DEPTH_MAX_HEIGHT = 1080
+# Cleaner mask for forward_inpaint. 0 disables that half of it.
+DEFAULT_INPAINT_MASK_DILATION = 2
+DEFAULT_INPAINT_MASK_FEATHER = 2
 
 logger = logging.getLogger("mono2vr")
 
@@ -35,6 +38,8 @@ class Job:
     inpaint_model: str | None = None
     mask_inner_dilation: int = 0
     mask_outer_dilation: int = 0
+    inpaint_mask_dilation: int = DEFAULT_INPAINT_MASK_DILATION
+    inpaint_mask_feather: int = DEFAULT_INPAINT_MASK_FEATHER
     synthetic_view: str = "both"
     pix_fmt: str = DEFAULT_PIX_FMT
     baseline_mode: str = "auto"
@@ -124,6 +129,8 @@ def resolve_job(job: Job) -> Job:
         raise ValueError("The comfort clamp must be a positive fraction of the width.")
     if job.depth_max_height is not None and job.depth_max_height < 0:
         raise ValueError("Depth cap must be a positive height, or 0 for the source resolution.")
+    if job.inpaint_mask_dilation < 0 or job.inpaint_mask_feather < 0:
+        raise ValueError("Inpaint mask dilation and feather must be zero or a positive pixel count.")
     return replace(
         job,
         baseline_mode=mode,

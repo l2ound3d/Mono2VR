@@ -12,7 +12,7 @@ from pathlib import Path
 from mono2vr.backends import BACKENDS, DEFAULT_BACKEND, get_backend
 from mono2vr.job import DEFAULT_CODEC, DEFAULT_METHOD, DEFAULT_PIX_FMT, Job, parse_convergence
 from mono2vr.naming import LAYOUTS
-from mono2vr.preview_media import VIEW_ORIGINAL, VIEW_SBS, VIEWS, prepare_preview_frame, probe_media
+from mono2vr.preview_media import STAGE_HEX, VIEW_ORIGINAL, VIEW_SBS, VIEWS, prepare_preview_frame, probe_media
 from mono2vr.studio import (
     BatchQueue,
     advanced_summary,
@@ -49,6 +49,9 @@ _CODECS = ("hevc_nvenc", "libx264", "libx265")
 _PIX_FMTS = ("yuv420p", "yuv420p10le")
 _DEPTH_CAPS = ("1080p", "720p", "Native")
 _DEPTH_CAP_HEIGHT = {"1080p": 1080, "720p": 720, "Native": 0}
+
+# Vertical padding packed around each queue row. The viewport snaps to these edges.
+_ROW_PAD = 3
 
 _BG = "#121214"
 _CARD = "#1c1c1f"
@@ -122,6 +125,11 @@ class App:
         self._showing_active = False
         self._last_metric: bool | None = None
         self.advanced_open = False
+        self._fit_pending = False
+        self._fitting = False
+        self._fitting_text = False
+        self._syncing_scroll = False
+        self._log_visible = False
         self.font_family = _pick_font(root)
 
         self.input_var = tk.StringVar()
@@ -214,7 +222,11 @@ class App:
         self.body = body
 
         body.columnconfigure(0, weight=1)
+        body.rowconfigure(0, weight=0)
+        body.rowconfigure(1, weight=0)
         body.rowconfigure(2, weight=0, minsize=0)
+        body.rowconfigure(3, weight=0)
+        body.bind("<Configure>", self._on_body_configure)
         self.stage_slot = tk.Frame(body, bg=_BG, height=360)
         self.stage_slot.grid(row=0, column=0, sticky="ew")
         self.stage_slot.pack_propagate(False)
@@ -295,8 +307,8 @@ class App:
 
     def _build_stage(self):
         tk = self.tk
-        self.stage = tk.Frame(self.stage_slot, bg="#000000")
-        self.stage_canvas = tk.Canvas(self.stage, bg="#000000", highlightthickness=0, bd=0)
+        self.stage = tk.Frame(self.stage_slot, bg=STAGE_HEX)
+        self.stage_canvas = tk.Canvas(self.stage, bg=STAGE_HEX, highlightthickness=0, bd=0)
         self.stage_canvas.pack(fill="both", expand=True)
         self.stage_canvas.bind("<Configure>", lambda _event: self._request_frame())
         self.meta_label = tk.Label(self.stage, text="", bg="#242428", fg=_TEXT, font=self._font(11), padx=10, pady=4)
@@ -369,22 +381,39 @@ class App:
     def _build_queue(self):
         tk = self.tk
         self.queue_panel = tk.Frame(self.body, bg=_CARD, highlightthickness=1, highlightbackground=_LINE)
-        header = tk.Frame(self.queue_panel, bg=_CARD)
-        header.pack(fill="x", padx=12, pady=(10, 6))
-        tk.Label(header, text="Queue", bg=_CARD, fg=_TEXT, font=self._font(12, "bold")).pack(side="left")
-        self.queue_count = tk.Label(header, text="", bg=_CARD, fg=_MUTED, font=self._font(11))
+        self.queue_header = tk.Frame(self.queue_panel, bg=_CARD)
+        self.queue_header.pack(fill="x", padx=12, pady=(10, 6))
+        tk.Label(self.queue_header, text="Queue", bg=_CARD, fg=_TEXT, font=self._font(12, "bold")).pack(side="left")
+        self.queue_count = tk.Label(self.queue_header, text="", bg=_CARD, fg=_MUTED, font=self._font(11))
         self.queue_count.pack(side="left", padx=(8, 0))
-        self.add_queue_button = self._make_button(header, "+  Drop or Add Files", lambda: self._post_add_menu(self.add_queue_button), "secondary")
+        self.add_queue_button = self._make_button(self.queue_header, "+  Drop or Add Files", lambda: self._post_add_menu(self.add_queue_button), "secondary")
         self.add_queue_button.pack(side="right")
-        self.clear_button = self._make_button(header, "Clear done", self.clear_completed, "secondary")
+        self.clear_button = self._make_button(self.queue_header, "Clear done", self.clear_completed, "secondary")
         self.clear_button.pack(side="right", padx=(0, 8))
-        self.queue_canvas = tk.Canvas(self.queue_panel, bg=_CARD, highlightthickness=0, height=120, bd=0)
-        self.queue_canvas.pack(fill="both", expand=True, padx=6, pady=(0, 8))
+        self.queue_view = tk.Frame(self.queue_panel, bg=_CARD)
+        self.queue_view.pack(fill="x", anchor="n", padx=6, pady=(0, 8))
+        self.queue_scroll = tk.Scrollbar(
+            self.queue_view,
+            orient="vertical",
+            width=12,
+            bg="#8d8d98",
+            troughcolor="#101013",
+            activebackground="#d0d0d6",
+            highlightthickness=0,
+            bd=0,
+            relief="flat",
+            elementborderwidth=1,
+            jump=0,
+        )
+        self.queue_canvas = tk.Canvas(self.queue_view, bg=_CARD, highlightthickness=0, height=72, bd=0)
+        self.queue_canvas.pack(side="left", fill="x", expand=True)
+        self.queue_canvas.configure(yscrollcommand=self._on_queue_yview, yscrollincrement=1)
+        self.queue_scroll.configure(command=self.queue_canvas.yview)
         self.queue_inner = tk.Frame(self.queue_canvas, bg=_CARD)
         self._queue_window = self.queue_canvas.create_window((0, 0), window=self.queue_inner, anchor="nw")
-        self.queue_canvas.bind("<Configure>", lambda _event: self._sync_scroll())
-        self.queue_canvas.bind("<Enter>", lambda _event: self._bind_wheel(True))
-        self.queue_canvas.bind("<Leave>", lambda _event: self._bind_wheel(False))
+        self.queue_canvas.bind("<Configure>", self._on_canvas_configure)
+        for widget in (self.queue_panel, self.queue_view, self.queue_canvas, self.queue_header):
+            self._hook_wheel(widget)
 
     def _build_bottom(self):
         tk = self.tk
@@ -398,15 +427,16 @@ class App:
         adv_head.bind("<Button-1>", lambda _event: self.toggle_advanced())
         self.chevron = tk.Label(adv_head, text="›", bg=_CARD, fg=_MUTED, font=self._font(14, "bold"))
         self.chevron.pack(side="left", padx=(14, 6), pady=10)
-        title = tk.Label(adv_head, text="Advanced Settings", bg=_CARD, fg=_TEXT, font=self._font(12, "bold"))
-        title.pack(side="left")
-        self.summary_label = tk.Label(adv_head, textvariable=self.summary_var, bg=_CARD, fg=_MUTED, font=self._font(11))
+        self.adv_title = tk.Label(adv_head, text="Advanced Settings", bg=_CARD, fg=_TEXT, font=self._font(12, "bold"))
+        self.adv_title.pack(side="left")
+        self.summary_label = tk.Label(adv_head, text="", bg=_CARD, fg=_MUTED, font=self._font(11))
         self.summary_label.pack(side="left", padx=(10, 12))
-        for widget in (self.chevron, title, self.summary_label):
+        for widget in (self.chevron, self.adv_title, self.summary_label):
             widget.bind("<Button-1>", lambda _event: self.toggle_advanced())
 
-        self.advanced_body = tk.Frame(self.advanced, bg=_CARD)
-        self.advanced_body.grid(row=1, column=0, sticky="ew", padx=8, pady=(0, 8))
+        # Full width, so the four setting columns stay readable at 1040.
+        self.advanced_body = tk.Frame(self.bottom, bg=_CARD, highlightthickness=1, highlightbackground=_LINE)
+        self.advanced_body.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
         for column in range(4):
             self.advanced_body.columnconfigure(column, weight=1)
         self._labeled_combo(self.advanced_body, 0, 0, "Depth backend", self.backend_var, [item.id for item in BACKENDS], 18)
@@ -422,17 +452,18 @@ class App:
         self._labeled_spin(self.advanced_body, 2, 2, "Max fps", self.fps_var, 1, 240, 1)
         self._labeled_entry(self.advanced_body, 2, 3, "Other iw3 model", self.custom_var)
         checks = tk.Frame(self.advanced_body, bg=_CARD)
-        checks.grid(row=3, column=0, columnspan=4, sticky="w", padx=6, pady=(2, 4))
+        checks.grid(row=3, column=0, columnspan=4, sticky="w", padx=6, pady=(0, 2))
         self.ttk.Checkbutton(checks, text="Scene cuts", variable=self.scene_var).pack(side="left", padx=(0, 12))
         self.ema_check = self.ttk.Checkbutton(checks, text="Flicker smoothing (relative depth)", variable=self.ema_var)
         self.ema_check.pack(side="left", padx=(0, 12))
         self.ttk.Checkbutton(checks, text="Low VRAM", variable=self.low_vram_var).pack(side="left")
         self.note = self.ttk.Label(self.advanced_body, text="", style="Muted.TLabel", wraplength=560, justify="left")
-        self.note.grid(row=4, column=0, columnspan=4, sticky="ew", padx=6, pady=(0, 4))
+        self.note.grid(row=4, column=0, columnspan=4, sticky="ew", padx=6, pady=(0, 2))
         self.advanced_body.bind("<Configure>", self._fit_note, add="+")
+        # Hidden until a line is written, so an idle convert does not reserve a blank box.
         self.log = tk.Text(
             self.advanced_body,
-            height=3,
+            height=2,
             bg=_FIELD,
             fg=_TEXT,
             insertbackground=_TEXT,
@@ -441,11 +472,11 @@ class App:
             font=self._font(10),
             wrap="word",
         )
-        self.log.grid(row=5, column=0, columnspan=4, sticky="ew", padx=6, pady=(0, 6))
         self.advanced_body.grid_remove()
 
-        folder = tk.Frame(self.bottom, bg=_CARD, highlightthickness=1, highlightbackground=_LINE)
-        folder.grid(row=0, column=1, sticky="ne", padx=(12, 0))
+        self.folder = tk.Frame(self.bottom, bg=_CARD, highlightthickness=1, highlightbackground=_LINE)
+        self.folder.grid(row=0, column=1, sticky="ne", padx=(12, 0))
+        folder = self.folder
         tk.Label(folder, text="Save to", bg=_CARD, fg=_MUTED, font=self._font(11)).pack(side="left", padx=(12, 6), pady=12)
         self.output_label = tk.Label(folder, text="", bg=_CARD, fg=_TEXT, font=self._font(11))
         self.output_label.pack(side="left", pady=12)
@@ -455,7 +486,7 @@ class App:
 
     def _labeled_combo(self, parent, row, column, title, variable, values, width):
         cell = self.tk.Frame(parent, bg=_CARD)
-        cell.grid(row=row, column=column, sticky="ew", padx=6, pady=4)
+        cell.grid(row=row, column=column, sticky="ew", padx=6, pady=(2, 1))
         self.ttk.Label(cell, text=title, style="Muted.TLabel").pack(anchor="w")
         box = self.ttk.Combobox(cell, textvariable=variable, values=values, state="readonly", width=width)
         box.pack(fill="x", pady=(4, 0))
@@ -463,7 +494,7 @@ class App:
 
     def _labeled_entry(self, parent, row, column, title, variable):
         cell = self.tk.Frame(parent, bg=_CARD)
-        cell.grid(row=row, column=column, sticky="ew", padx=6, pady=4)
+        cell.grid(row=row, column=column, sticky="ew", padx=6, pady=(2, 1))
         self.ttk.Label(cell, text=title, style="Muted.TLabel").pack(anchor="w")
         entry = self.ttk.Entry(cell, textvariable=variable)
         entry.pack(fill="x", pady=(4, 0))
@@ -471,7 +502,7 @@ class App:
 
     def _labeled_spin(self, parent, row, column, title, variable, start, end, step):
         cell = self.tk.Frame(parent, bg=_CARD)
-        cell.grid(row=row, column=column, sticky="ew", padx=6, pady=4)
+        cell.grid(row=row, column=column, sticky="ew", padx=6, pady=(2, 1))
         self.ttk.Label(cell, text=title, style="Muted.TLabel").pack(anchor="w")
         box = self.ttk.Spinbox(cell, textvariable=variable, from_=start, to=end, increment=step)
         box.pack(fill="x", pady=(4, 0))
@@ -614,15 +645,15 @@ class App:
     def toggle_advanced(self):
         self.advanced_open = not self.advanced_open
         if self.advanced_open:
-            self.advanced_body.grid(row=1, column=0, sticky="ew", padx=8, pady=(0, 8))
+            self.advanced_body.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+            if self._log_visible:
+                self._show_log()
             self.chevron.configure(text="˅")
-            if self._showing_active:
-                self.stage_slot.configure(height=180)
         else:
             self.advanced_body.grid_remove()
             self.chevron.configure(text="›")
-            if self._showing_active:
-                self.stage_slot.configure(height=248)
+        self._apply_gaps()
+        self._fit_layout()
 
     def _refresh_summary(self, *_args):
         if not hasattr(self, "summary_var"):
@@ -636,15 +667,90 @@ class App:
                 self.method_var.get(),
             )
         )
+        self._fit_bottom_text()
+
+    def _ellipsize(self, text: str, max_px: int, widget, tail: bool = False) -> str:
+        if not text:
+            return ""
+        font = tkfont.Font(font=widget.cget("font"))
+        if max_px < 16 or font.measure(text) <= max_px:
+            return text
+        ellipsis = "…"
+        lo, hi = 0, len(text)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if tail:
+                candidate = ellipsis + text[len(text) - mid :]
+            else:
+                candidate = text[:mid].rstrip() + ellipsis
+            if font.measure(candidate) <= max_px:
+                lo = mid + 1
+            else:
+                hi = mid
+        keep = max(0, lo - 1)
+        if keep <= 0:
+            return ellipsis
+        if tail:
+            return self._ellipsize_path_tail(text, max_px, font, ellipsis + text[len(text) - keep :])
+        return text[:keep].rstrip() + ellipsis
+
+    def _ellipsize_path_tail(self, text: str, max_px: int, font, fallback: str) -> str:
+        """Cut a folder path on a slash so the tail stays recognizable."""
+        best = None
+        for index, char in enumerate(text):
+            if char not in "\\/" or index == 0:
+                continue
+            candidate = "…" + text[index:]
+            if font.measure(candidate) <= max_px:
+                best = candidate
+                break
+        # A very short tail leaves the budget unused. Fill it instead.
+        if best is not None and font.measure(best) >= max_px * 0.65:
+            return best
+        return fallback
+
+    def _fit_bottom_text(self, *_args):
+        """Keep the settings summary whole, and shorten the folder path first."""
+        if self._fitting_text or not hasattr(self, "output_label") or not hasattr(self, "summary_label"):
+            return
+        self._fitting_text = True
+        try:
+            total = int(self.bottom.winfo_width())
+            if total < 40:
+                total = max(0, int(self.root.winfo_width()) - 56)
+            summary = self.summary_var.get()
+            path = self.output_var.get().strip()
+            summary_px = tkfont.Font(font=self.summary_label.cget("font")).measure(summary) if summary else 0
+            fixed = (
+                int(self.chevron.winfo_reqwidth())
+                + int(self.adv_title.winfo_reqwidth())
+                + self._folder_chrome()
+                + 80
+            )
+            path_budget = total - fixed - summary_px
+            path_floor = 168
+            if path_budget < path_floor:
+                path_budget = path_floor
+                summary_budget = max(24, total - fixed - path_floor)
+            else:
+                summary_budget = summary_px or 24
+            self.output_label.configure(text=self._ellipsize(path, int(path_budget), self.output_label, tail=True))
+            self.summary_label.configure(text=self._ellipsize(summary, int(summary_budget), self.summary_label))
+            self._refresh_settings()
+        finally:
+            self._fitting_text = False
+
+    def _folder_chrome(self) -> int:
+        """Save-to pill width besides the path text itself."""
+        folder = int(self.folder.winfo_reqwidth())
+        label = int(self.output_label.winfo_reqwidth())
+        return max(140, folder - label)
 
     def _paint_output(self, *_args):
-        if not hasattr(self, "output_label"):
-            return
-        text = self.output_var.get().strip()
-        if len(text) > 46:
-            text = "…" + text[-44:]
-        self.output_label.configure(text=text)
-        self._refresh_settings()
+        self._fit_bottom_text()
+
+    def _clip_summary(self, *_args):
+        self._fit_bottom_text()
 
     def _settings_dict(self) -> dict:
         try:
@@ -804,9 +910,8 @@ class App:
         if active and not self._showing_active:
             self.drop.pack_forget()
             self.stage.pack(fill="both", expand=True)
-            self.stage_slot.configure(height=220 if self.advanced_open else 248)
-            self.body.rowconfigure(2, weight=1, minsize=150)
-            self.queue_panel.grid(row=2, column=0, sticky="nsew", pady=(14, 0))
+            self.body.rowconfigure(2, weight=1, minsize=0)
+            self.queue_panel.grid(row=2, column=0, sticky="nsew", pady=(self._gap(), 0))
             self.transport.lift()
             self.meta_label.lift()
             self.chip_label.lift()
@@ -814,10 +919,10 @@ class App:
             self.stage.pack_forget()
             self.queue_panel.grid_remove()
             self.body.rowconfigure(2, weight=0, minsize=0)
-            self.stage_slot.configure(height=360)
             self.drop.pack(fill="both", expand=True)
         self._showing_active = active
         self._update_actions()
+        self._fit_layout()
 
     def _update_actions(self):
         items = self.batch.snapshot()
@@ -846,6 +951,7 @@ class App:
         for item in self.batch.snapshot():
             self._build_row(item)
         self._update_actions()
+        self._fit_layout()
         self._sync_scroll()
         if view and view != (0.0, 1.0):
             self.queue_canvas.yview_moveto(view[0])
@@ -857,7 +963,7 @@ class App:
         bg = _SELECTED if selected else _CARD_RAISED
         border = _BLUE if selected else _LINE
         row = tk.Frame(self.queue_inner, bg=bg, highlightthickness=1, highlightbackground=border)
-        row.pack(fill="x", padx=6, pady=3)
+        row.pack(fill="x", padx=6, pady=_ROW_PAD)
         thumb = tk.Canvas(row, width=84, height=48, bg="#101012", highlightthickness=0)
         thumb.pack(side="left", padx=8, pady=8)
         photo = self._thumb_photos.get(item.item_id)
@@ -949,6 +1055,7 @@ class App:
         self._bind_select(row, item.item_id)
 
     def _bind_select(self, widget, item_id: int):
+        self._hook_wheel(widget)
         if widget.winfo_class() in {"Button", "TButton"}:
             return
         widget.bind("<Button-1>", lambda _event, ident=item_id: self._select(ident))
@@ -974,30 +1081,192 @@ class App:
                 continue
             row["detail"].configure(text=format_item_detail(item, self.layout_var.get(), self.codec_var.get()))
 
-    def _sync_scroll(self):
-        self.queue_inner.update_idletasks()
-        bbox = self.queue_canvas.bbox("all")
-        if not bbox:
-            return
-        self.queue_canvas.configure(scrollregion=bbox)
-        width = max(self.queue_canvas.winfo_width(), 1)
-        self.queue_canvas.itemconfigure(self._queue_window, width=width)
+    def _hook_wheel(self, widget):
+        widget.bind("<MouseWheel>", self._on_wheel, add="+")
+        widget.bind("<Button-4>", self._on_wheel, add="+")
+        widget.bind("<Button-5>", self._on_wheel, add="+")
 
-    def _bind_wheel(self, active: bool):
-        if active:
-            self.root.bind_all("<MouseWheel>", self._on_wheel)
-            self.root.bind_all("<Button-4>", self._on_wheel)
-            self.root.bind_all("<Button-5>", self._on_wheel)
-        else:
-            self.root.unbind_all("<MouseWheel>")
-            self.root.unbind_all("<Button-4>")
-            self.root.unbind_all("<Button-5>")
+    def _on_canvas_configure(self, event):
+        if event.widget is not self.queue_canvas or event.width < 2:
+            return
+        self.queue_canvas.itemconfigure(self._queue_window, width=event.width)
+        self._sync_scroll()
+
+    def _on_queue_yview(self, first, last):
+        self.queue_scroll.set(first, last)
+        overflows = float(last) - float(first) < 0.999
+        if overflows:
+            if not self.queue_scroll.winfo_manager():
+                self.queue_scroll.pack(side="right", fill="y", padx=(4, 0))
+        elif self.queue_scroll.winfo_manager():
+            self.queue_scroll.pack_forget()
+
+    def _sync_scroll(self):
+        if not hasattr(self, "queue_canvas") or self._syncing_scroll:
+            return
+        self._syncing_scroll = True
+        try:
+            self.queue_inner.update_idletasks()
+            width = max(int(self.queue_canvas.winfo_width() or 1), 1)
+            self.queue_canvas.itemconfigure(self._queue_window, width=width)
+            content = self._queue_content_height()
+            self.queue_canvas.configure(scrollregion=(0, 0, width, max(content, 1)))
+        finally:
+            self._syncing_scroll = False
+
+    def _queue_content_height(self) -> int:
+        ends = self._row_ends()
+        if ends:
+            return ends[-1]
+        return 0
+
+    def _row_ends(self) -> list[int]:
+        """Y positions just below each queued row, including its padding."""
+        if not hasattr(self, "queue_inner"):
+            return []
+        children = self.queue_inner.winfo_children()
+        if not children:
+            return []
+        self.queue_inner.update_idletasks()
+        ends: list[int] = []
+        y = 0
+        for child in children:
+            y += _ROW_PAD + max(1, int(child.winfo_reqheight())) + _ROW_PAD
+            ends.append(y)
+        return ends
 
     def _on_wheel(self, event):
-        if getattr(event, "num", None) == 4 or getattr(event, "delta", 0) > 0:
-            self.queue_canvas.yview_scroll(-1, "units")
+        if self._queue_content_height() <= int(self.queue_canvas.cget("height")) + 1:
+            return
+        delta = getattr(event, "delta", 0)
+        number = getattr(event, "num", None)
+        direction = -1 if number == 4 or delta > 0 else 1
+        self._scroll_queue(direction)
+        return "break"
+
+    def _scroll_queue(self, direction: int):
+        ends = self._row_ends()
+        if not ends:
+            return
+        total = ends[-1]
+        current = self.queue_canvas.yview()[0] * total
+        if direction < 0:
+            previous = [0, *[end for end in ends if end < current - 1]]
+            target = previous[-1]
         else:
-            self.queue_canvas.yview_scroll(1, "units")
+            nxt = [end for end in ends if end > current + 1]
+            target = nxt[0] if nxt else current
+        self.queue_canvas.yview_moveto(0 if total <= 0 else target / total)
+
+    def _gap(self) -> int:
+        return 8 if self.advanced_open else 14
+
+    def _apply_gaps(self):
+        gap = self._gap()
+        for widget in (self.controls, self.bottom):
+            if widget.winfo_manager():
+                widget.grid_configure(pady=(gap, 0))
+        if self.queue_panel.winfo_manager():
+            self.queue_panel.grid_configure(pady=(gap, 0))
+
+    def _queue_chrome(self) -> int:
+        """Queue card height that is not the scrolling list itself."""
+        self.queue_header.update_idletasks()
+        canvas_h = max(1, int(self.queue_canvas.cget("height")))
+        return max(1, int(self.queue_panel.winfo_reqheight()) - canvas_h)
+
+    def _on_body_configure(self, event):
+        if event.widget is not self.body or self._fitting:
+            return
+        if self._fit_pending:
+            return
+        self._fit_pending = True
+        self.root.after_idle(self._fit_layout)
+
+    def _fit_layout(self):
+        """Keep the settings on screen and clip the queue on row boundaries.
+
+        The preview stage gives up height when Advanced Settings is open.
+        The queue viewport is always an exact stack of whole rows, and the
+        rest of the list scrolls.
+        """
+        if self._fitting or not self._alive or not hasattr(self, "body"):
+            return
+        try:
+            if not self.root.winfo_exists():
+                return
+        except self.tk.TclError:
+            return
+        self._fitting = True
+        self._fit_pending = False
+        try:
+            self._apply_gaps()
+            self.root.update_idletasks()
+            body_h = int(self.body.winfo_height())
+            if body_h < 80:
+                return
+            controls_h = int(self.controls.winfo_reqheight())
+            bottom_h = int(self.bottom.winfo_reqheight())
+            gap = self._gap()
+            sections = 3 if self._showing_active else 2
+            # A few pixels of slack keep the bottom border inside the window.
+            room = body_h - controls_h - bottom_h - gap * sections - 4
+            if not self._showing_active:
+                self.stage_slot.configure(height=max(160, room))
+                return
+            ends = self._row_ends()
+            chrome = self._queue_chrome()
+            min_stage = 96 if self.advanced_open else 200
+            max_stage = 220 if self.advanced_open else 320
+            stage, viewport = self._stage_and_viewport(room, chrome, ends, min_stage, max_stage)
+            self.stage_slot.configure(height=int(stage))
+            self.queue_canvas.configure(height=max(1, int(viewport)))
+            self._sync_scroll()
+            for _ in range(6):
+                self.root.update_idletasks()
+                overflow = self._bottom_overflow()
+                if overflow <= 1:
+                    break
+                stage_h = int(self.stage_slot.cget("height"))
+                if stage_h - overflow >= 48:
+                    self.stage_slot.configure(height=stage_h - overflow)
+                    continue
+                current = int(self.queue_canvas.cget("height"))
+                smaller = [end for end in self._row_ends() if end < current - 1]
+                if not smaller:
+                    self.stage_slot.configure(height=max(48, stage_h - overflow))
+                    break
+                self.queue_canvas.configure(height=int(smaller[-1]))
+                self._sync_scroll()
+        finally:
+            try:
+                self._fit_bottom_text()
+            except self.tk.TclError:
+                pass
+            self._fitting = False
+
+    def _stage_and_viewport(self, room: int, chrome: int, ends: list[int], min_stage: int, max_stage: int):
+        content = ends[-1] if ends else 72
+        if room - chrome - content >= min_stage:
+            stage = min(max_stage, room - chrome - content)
+            return stage, content
+        budget = room - chrome - min_stage
+        fitting = [end for end in ends if end <= budget] if ends else []
+        if fitting:
+            viewport = fitting[-1]
+            stage = min(max_stage, room - chrome - viewport)
+            return stage, viewport
+        one = ends[0] if ends else 72
+        stage = max(48, room - chrome - one)
+        return stage, one
+
+    def _bottom_overflow(self) -> int:
+        limit = int(self.body.winfo_rooty()) + int(self.body.winfo_height())
+        edge = int(self.bottom.winfo_rooty()) + int(self.bottom.winfo_height())
+        return edge - limit
+
+    def _show_log(self):
+        self.log.grid(row=5, column=0, columnspan=4, sticky="ew", padx=6, pady=(2, 4))
 
     def _reveal(self, path: Path | None):
         if path is None:
@@ -1407,6 +1676,12 @@ class App:
             return
         self.log.insert("end", text + "\n")
         self.log.see("end")
+        if self._log_visible:
+            return
+        self._log_visible = True
+        if self.advanced_open:
+            self._show_log()
+            self._fit_layout()
 
     def _enable_file_drop(self):
         try:

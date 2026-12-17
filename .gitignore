@@ -1,4 +1,7 @@
 .local/
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
+Mono2VR.exe
 .mono2vr-local-root
 __pycache__/
 *.py[cod]

@@ -74,6 +74,12 @@ def _log_job(job: Job) -> None:
         )
     else:
         logger.info("Relative depth: divergence %.2f, convergence %.2f", job.strength, job.convergence)
+    if job.method == "forward_inpaint":
+        logger.info(
+            "Cleaner mask: outer dilation %d px, feather %d px",
+            job.inpaint_mask_dilation,
+            job.inpaint_mask_feather,
+        )
 
 
 def _convert_iw3(job: Job, files: list[Path], progress, stop_event) -> list[Path]:
@@ -87,6 +93,8 @@ def _convert_iw3(job: Job, files: list[Path], progress, stop_event) -> list[Path
         import mono2vr.depth_pro2  # noqa: F401  (registers DP2_* with iw3)
         from iw3.depth_model_factory import create_depth_model
         from iw3.utils import create_parser, iw3_main, set_state_args
+
+        _install_cleaner_mask(job)
     except ImportError as exc:
         raise RuntimeError(
             "iw3 could not be imported. Run scripts/setup.ps1 so the nunif submodule, "
@@ -197,7 +205,11 @@ def _fill_args(args, job: Job, settings: BaselineSettings, video: Path, output: 
     args.preset = "p5" if "nvenc" in job.codec else "medium"
     args.inpaint_model = job.inpaint_model
     args.mask_inner_dilation = job.mask_inner_dilation
-    args.mask_outer_dilation = job.mask_outer_dilation
+    # forward_inpaint owns its outer dilation. Other methods keep the legacy knob.
+    if job.method == "forward_inpaint":
+        args.mask_outer_dilation = int(job.inpaint_mask_dilation)
+    else:
+        args.mask_outer_dilation = job.mask_outer_dilation
     args.synthetic_view = job.synthetic_view
     args.pix_fmt = job.pix_fmt
     args.video_format = "mp4"
@@ -299,6 +311,16 @@ def _probe(video: Path) -> tuple[int, int, float]:
             raise RuntimeError(f"No video frames in {video}")
         rate = float(stream.average_rate) if stream.average_rate else 30.0
         return int(frame.height), int(frame.width), rate
+
+
+def _install_cleaner_mask(job: Job) -> None:
+    """Dilation and feather for forward_inpaint. Preview and full converts share this path."""
+    from mono2vr.inpaint_mask import configure_cleaner_mask
+
+    if job.method == "forward_inpaint":
+        configure_cleaner_mask(job.inpaint_mask_dilation, job.inpaint_mask_feather)
+    else:
+        configure_cleaner_mask(0, 0)
 
 
 def _ensure_nunif() -> None:
