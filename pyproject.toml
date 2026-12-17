@@ -9,6 +9,7 @@ dependencies = [
     "av>=14",
     "numpy>=1.26",
     "pillow>=10",
+    "tkinterdnd2>=0.4",
 ]
 
 [project.optional-dependencies]
