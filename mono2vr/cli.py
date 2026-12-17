@@ -7,7 +7,7 @@ import logging
 import sys
 
 from mono2vr.backends import BACKENDS, DEFAULT_BACKEND
-from mono2vr.job import Job, parse_convergence
+from mono2vr.job import DEFAULT_METHOD, Job, parse_convergence
 from mono2vr.naming import LAYOUTS
 from mono2vr.paths import apply_local_env
 
@@ -26,7 +26,35 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--list-backends", action="store_true", help="Print the built-in depth backends and exit.")
     parser.add_argument("--layout", default="full_sbs", choices=LAYOUTS, help="Stereo layout. Default: full_sbs.")
-    parser.add_argument("--method", default="row_flow_v3", help="iw3 stereo method. Default: row_flow_v3.")
+    parser.add_argument(
+        "--method",
+        default=DEFAULT_METHOD,
+        help=f"iw3 stereo method. Default: {DEFAULT_METHOD}.",
+    )
+    parser.add_argument(
+        "--inpaint-model",
+        default=None,
+        help="Inpaint checkpoint name. Unset uses iw3's light_inpaint_v1.",
+    )
+    parser.add_argument(
+        "--mask-inner-dilation",
+        type=int,
+        default=0,
+        help="Pixels to dilate the inpaint mask inward. Default: 0.",
+    )
+    parser.add_argument(
+        "--mask-outer-dilation",
+        type=int,
+        default=0,
+        help="Pixels to dilate the inpaint mask outward. Default: 0.",
+    )
+    parser.add_argument(
+        "--synthetic-view",
+        default="both",
+        choices=("both", "right", "left"),
+        help="Which eye to synthesize. Default: both.",
+    )
+    parser.add_argument("--pix-fmt", default="yuv420p", help="Output pixel format. Default: yuv420p.")
     parser.add_argument(
         "--baseline-mode",
         default="auto",
@@ -109,6 +137,11 @@ def main(argv: list[str] | None = None) -> int:
         backend=args.backend,
         layout=args.layout,
         method=args.method,
+        inpaint_model=args.inpaint_model,
+        mask_inner_dilation=args.mask_inner_dilation,
+        mask_outer_dilation=args.mask_outer_dilation,
+        synthetic_view=args.synthetic_view,
+        pix_fmt=args.pix_fmt,
         baseline_mode=args.baseline_mode,
         strength=args.strength,
         convergence=args.convergence,

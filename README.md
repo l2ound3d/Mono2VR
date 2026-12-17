@@ -32,7 +32,7 @@ D:\mono2vr-local\venv\Scripts\python.exe -m pytest
 
 `scripts\run-cli.ps1` forwards every argument as typed. `-i` and `-o` are not PowerShell parameters.
 
-`DP2_S` is the default. On an RTX 5090 it held about 9.4 fps on a 16 s 1920×800 clip (52 s). `DP2_H` is the H+ model from the Depth Pro 2 paper; the same clip took 304 s (about 1.3 fps) and about 14.6 GB more VRAM. `VDA_S` took 23 s and is the faster relative-depth choice when metric scale is not required. Weights download into the local torch cache on first use. B and L sit between S and H.
+`DP2_S` is the default. On an RTX 5090 it held about 9.4 fps on a 16 s 1920×800 clip (52 s). `DP2_H` is the H+ model from the Depth Pro 2 paper; the same clip took 304 s (about 1.3 fps) and about 14.6 GB more VRAM. `VDA_S` took 23 s and is the faster relative-depth choice when metric scale is not required. Depth weights download into the local torch cache on first use. The `forward_inpaint` weights (`light_inpaint_v1`, image and video) download into the local nunif cache, `NUNIF_HOME` (`<local root>\nunif\iw3\pretrained_models\hub\checkpoints`), during setup and again on the first inpaint convert if they are missing. B and L sit between S and H.
 
 Depth Pro 2's own install notes cover Linux and Apple silicon. On the RTX 5090 machine (Windows 11, Python 3.14.5, torch 2.11.0+cu128) the install and a bf16 forward both succeeded. The setup script still stops with that install's error if it does not.
 
@@ -63,7 +63,9 @@ Built-in backends:
 
 iw3 currently ships Depth Anything 3 mono as a relative model, not a metric checkpoint. A typed name that iw3 knows but this list does not is still accepted. Names containing `Metric`, and the `ZoeD` / `Any_V2_N` / `Any_V2_K` families, are treated as metric.
 
-Any other iw3 method string is accepted on the command line (`--method row_flow_v3` is the default). The window offers `row_flow_v3`, `mlbw_l2`, and `forward_fill`.
+`forward_inpaint` is the default stereo method. On an RTX 5090, `row_flow_v3` blends a ghost copy of the foreground into one eye and smears edges around people. `forward_inpaint` with iw3's `light_inpaint_v1` fills those holes. It costs about 20 percent more render time. Any other iw3 method string is accepted on the command line. The window offers `forward_inpaint`, `row_flow_v3`, `mlbw_l2`, and `forward_fill`. `mlbw_l2_inpaint` is left out of the window because it draws vertical stripes in this setup.
+
+`--inpaint-model` defaults to unset, which is `light_inpaint_v1` inside iw3. `--mask-inner-dilation` and `--mask-outer-dilation` default to 0, `--synthetic-view` defaults to `both`, and `--pix-fmt` defaults to `yuv420p`.
 
 ## True baseline
 
@@ -87,11 +89,11 @@ iw3's warp does not take disparity in pixels. With its convergence held at 0.5, 
 depth = 0.5 + d / (divergence * 0.01 * max(height, width))
 ```
 
-`divergence` is chosen so that comfort limit lands on depth 0 and depth 1, then capped at the value that stereo method was trained for. `row_flow_v3` was trained up to 5. On a landscape frame the 2.5 percent clamp is exactly that cap. The same capped value is what iw3 receives, so the clamp and the warp agree. The mapper is forced to `none`. iw3 would otherwise run a metric model through its `div_6` curve and undo the linear disparity.
+`divergence` is chosen so that comfort limit lands on depth 0 and depth 1, then capped at the value that stereo method was trained for. `forward_inpaint` and `row_flow_v3` were both trained up to 5. On a landscape frame the 2.5 percent clamp is exactly that cap. The same capped value is what iw3 receives, so the clamp and the warp agree. The mapper is forced to `none`. iw3 would otherwise run a metric model through its `div_6` curve and undo the linear disparity.
 
 Relative models keep iw3's divergence (default 2) and convergence (default 0.5, in the 0 to 1 range). Flicker smoothing (`--ema-normalize`) stays on for those and stays off for true baseline, because a running min/max would throw away the metric scale. Scene-cut detection stays on for both. A cut resets Depth Pro 2's clip, its locked focal length, and the automatic screen distance.
 
-Depth Pro 2 video uses its buffered mode: 16-frame clips overlapping by 4. Overlaps are cross-faded in inverse depth with the ramp that leaves the endpoints out, then converted to meters with the focal length locked for that shot. The first clip estimates the focal length unless you passed one in.
+Depth Pro 2 video uses its buffered mode: 16-frame clips overlapping by 4. Overlaps are cross-faded in inverse depth with the ramp that leaves the endpoints out, then converted to meters with the focal length locked for that shot. The first clip estimates the focal length unless you passed one in. `DepthPro2Model` ignores iw3's `--depth-aa`. `infer` and `flush` accept the flag because that is the iw3 call signature, and they do not apply it. The overlap blend is the temporal filter.
 
 ## Output files
 
@@ -136,7 +138,7 @@ Still worth a look after this change, on a real shot rather than the synthetic C
 2. A 5 s preview of a longer file should have about 5 s of audio, including the keyframe iw3 adds before `--start-time`, not the whole soundtrack.
 3. Depth boost above 1 on a wide shot. 1.0 is the true 65 mm and will look milder than `VDA_S`. The logged focal length can be several thousand pixels; with `auto` that does not itself flatten the stereo.
 4. `.\scripts\run-cli.ps1 -i clip.mp4 -o out --backend DP2_S` from PowerShell, and a title that contains a colon.
-5. `row_flow_v3` and `forward_fill` should agree while divergence stays at or below 5. The learned warp was trained to copy the pixel warp inside that range, and it is still an approximation.
+5. `forward_inpaint` is the default because `row_flow_v3` ghosted foreground into one eye and smeared edges on the 5090. The inpaint pass is about 20 percent slower. `row_flow_v3` and `forward_fill` should still agree while divergence stays at or below 5. The learned warp was trained to copy the pixel warp inside that range, and it is still an approximation.
 6. A phone video with a rotation tag. The size used for the baseline and the size iw3 warps should match. A squashed result means the display matrix and the warp disagreed.
 7. ZoeDepth and Video Depth Anything metric use the 60 degree focal fallback, so their scale needs a look. A hard cut should not carry the previous shot's depth, focal length, or screen distance.
 

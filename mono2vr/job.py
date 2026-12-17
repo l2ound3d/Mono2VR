@@ -10,6 +10,10 @@ from mono2vr.disparity import BASELINE_M, DEFAULT_FOV_DEG, DEFAULT_MAX_DISPARITY
 
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v", ".ts", ".m2ts", ".mpg", ".mpeg", ".wmv"}
 
+# row_flow_v3 copies a ghost of the foreground into one eye and smears edges.
+# forward_inpaint with iw3's light_inpaint_v1 fills those holes instead.
+DEFAULT_METHOD = "forward_inpaint"
+
 
 @dataclass
 class Job:
@@ -17,7 +21,12 @@ class Job:
     output_dir: Path
     backend: str = DEFAULT_BACKEND
     layout: str = "full_sbs"
-    method: str = "row_flow_v3"
+    method: str = DEFAULT_METHOD
+    inpaint_model: str | None = None
+    mask_inner_dilation: int = 0
+    mask_outer_dilation: int = 0
+    synthetic_view: str = "both"
+    pix_fmt: str = "yuv420p"
     baseline_mode: str = "auto"
     strength: float | None = None
     convergence: float | None = None

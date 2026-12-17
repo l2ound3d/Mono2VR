@@ -132,6 +132,12 @@ if ($LASTEXITCODE -ne 0) {
 $Site = (& $VenvPy -c "import sysconfig; print(sysconfig.get_paths()['purelib'])").Trim()
 Copy-Item -Force (Join-Path $Project "scripts\sitecustomize.py") (Join-Path $Site "sitecustomize.py")
 
+Write-Host "== inpaint weights"
+& $VenvPy -c "from mono2vr.inpaint_cache import ensure_inpaint_weights; ensure_inpaint_weights()"
+if ($LASTEXITCODE -ne 0) {
+    throw "Could not download the forward_inpaint weights into the local nunif cache."
+}
+
 Write-Host ""
 Write-Host "Setup finished."
 Write-Host "GUI:  .\Mono2VR.bat"

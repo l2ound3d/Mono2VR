@@ -69,6 +69,10 @@ def _log_job(job: Job) -> None:
 
 
 def _convert_iw3(job: Job, files: list[Path], progress, stop_event) -> list[Path]:
+    if "inpaint" in job.method:
+        from mono2vr.inpaint_cache import ensure_inpaint_weights
+
+        ensure_inpaint_weights()
     _ensure_nunif()
     _register_mime()
     try:
@@ -178,7 +182,11 @@ def _fill_args(args, job: Job, settings: BaselineSettings, video: Path, output: 
     args.crf = job.crf
     args.video_codec = job.codec
     args.preset = "p5" if "nvenc" in job.codec else "medium"
-    args.pix_fmt = "yuv420p"
+    args.inpaint_model = job.inpaint_model
+    args.mask_inner_dilation = job.mask_inner_dilation
+    args.mask_outer_dilation = job.mask_outer_dilation
+    args.synthetic_view = job.synthetic_view
+    args.pix_fmt = job.pix_fmt
     args.video_format = "mp4"
     args.low_vram = job.low_vram
     args.max_workers = 0

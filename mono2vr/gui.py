@@ -8,7 +8,7 @@ import threading
 from pathlib import Path
 
 from mono2vr.backends import BACKENDS, DEFAULT_BACKEND, get_backend
-from mono2vr.job import Job, parse_convergence
+from mono2vr.job import DEFAULT_METHOD, Job, parse_convergence
 from mono2vr.naming import LAYOUTS
 
 logger = logging.getLogger("mono2vr")
@@ -19,7 +19,8 @@ _LAYOUT_LABELS = {
     "full_tb": "Full top-bottom",
     "half_tb": "Half top-bottom",
 }
-_METHODS = ("row_flow_v3", "mlbw_l2", "forward_fill")
+# mlbw_l2_inpaint is omitted: it draws vertical stripes in this setup.
+_METHODS = ("forward_inpaint", "row_flow_v3", "mlbw_l2", "forward_fill")
 _CODECS = ("libx264", "libx265", "h264_nvenc", "hevc_nvenc")
 
 
@@ -55,7 +56,7 @@ class App:
         self.output_var = tk.StringVar()
         self.backend_var = tk.StringVar(value=DEFAULT_BACKEND)
         self.custom_var = tk.StringVar()
-        self.method_var = tk.StringVar(value="row_flow_v3")
+        self.method_var = tk.StringVar(value=DEFAULT_METHOD)
         self.layout_var = tk.StringVar(value="full_sbs")
         self.codec_var = tk.StringVar(value="libx264")
         self.strength_var = tk.StringVar(value="1.0")
@@ -92,7 +93,7 @@ class App:
         options = ttk.Frame(frame)
         options.grid(row=5, column=0, columnspan=4, sticky="ew")
         ttk.Label(options, text="Stereo").pack(side="left", padx=(8, 4))
-        ttk.Combobox(options, textvariable=self.method_var, values=_METHODS, state="readonly", width=16).pack(side="left")
+        ttk.Combobox(options, textvariable=self.method_var, values=_METHODS, state="readonly", width=18).pack(side="left")
         ttk.Label(options, text="Layout").pack(side="left", padx=(16, 4))
         ttk.Combobox(
             options,

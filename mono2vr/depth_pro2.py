@@ -25,6 +25,13 @@ _PRESET = {
 
 
 class DepthPro2Model(BaseDepthModel):
+    """Depth Pro 2 depth model.
+
+    ``infer`` and ``flush`` accept ``depth_aa`` because that is the iw3 call
+    signature. The flag is ignored. Overlapping clips are blended in inverse
+    depth instead.
+    """
+
     order = 0
 
     def __init__(self, model_type: str):
@@ -145,6 +152,7 @@ class DepthPro2Model(BaseDepthModel):
         streaming: bool = False,
         **kwargs,
     ):
+        # depth_aa is part of the iw3 signature. Depth Pro 2 ignores it.
         self._mono2vr_edge = edge_dilation
         if not streaming:
             self.reset_state()
@@ -156,6 +164,7 @@ class DepthPro2Model(BaseDepthModel):
         return self._pack(emitted)
 
     def flush(self, enable_amp: bool = True, edge_dilation=0, depth_aa: bool = False, **kwargs):
+        # depth_aa is part of the iw3 signature. Depth Pro 2 ignores it.
         self._mono2vr_edge = edge_dilation
         return self._pack(self._blender.flush(self._predict_clip))
 
