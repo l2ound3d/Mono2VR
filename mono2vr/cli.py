@@ -7,7 +7,14 @@ import logging
 import sys
 
 from mono2vr.backends import BACKENDS, DEFAULT_BACKEND
-from mono2vr.job import DEFAULT_CODEC, DEFAULT_METHOD, DEFAULT_PIX_FMT, Job, parse_convergence
+from mono2vr.job import (
+    DEFAULT_CODEC,
+    DEFAULT_DEPTH_MAX_HEIGHT,
+    DEFAULT_METHOD,
+    DEFAULT_PIX_FMT,
+    Job,
+    parse_convergence,
+)
 from mono2vr.naming import LAYOUTS
 from mono2vr.paths import apply_local_env
 
@@ -96,6 +103,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--baseline-m", type=float, default=0.065, help="Interpupillary baseline in meters. Default: 0.065.")
     parser.add_argument("--window", type=int, default=16, help="Depth Pro 2 clip length. Default: 16.")
     parser.add_argument("--overlap", type=int, default=4, help="Frames shared by consecutive Depth Pro 2 clips. Default: 4.")
+    parser.add_argument(
+        "--depth-max-height",
+        type=int,
+        default=DEFAULT_DEPTH_MAX_HEIGHT,
+        help=(
+            f"Maximum height for Depth Pro 2 inference. Default: {DEFAULT_DEPTH_MAX_HEIGHT}. "
+            "0 uses the source resolution. Warping and output stay at full resolution."
+        ),
+    )
     parser.add_argument("--scene-detect", action=argparse.BooleanOptionalAction, default=True)
     ema = parser.add_mutually_exclusive_group()
     ema.add_argument("--ema", dest="ema", action="store_true")
@@ -163,6 +179,7 @@ def main(argv: list[str] | None = None) -> int:
         baseline_m=args.baseline_m,
         window=args.window,
         overlap=args.overlap,
+        depth_max_height=args.depth_max_height,
         scene_detect=args.scene_detect,
         ema=args.ema,
         codec=args.codec,

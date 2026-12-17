@@ -19,6 +19,8 @@ DEFAULT_METHOD = "forward_inpaint"
 DEFAULT_CODEC = "hevc_nvenc"
 FALLBACK_CODEC = "libx264"
 DEFAULT_PIX_FMT = "yuv420p"
+# Depth Pro 2 inference height. 0 and None keep the source resolution.
+DEFAULT_DEPTH_MAX_HEIGHT = 1080
 
 logger = logging.getLogger("mono2vr")
 
@@ -44,6 +46,7 @@ class Job:
     baseline_m: float = BASELINE_M
     window: int = 16
     overlap: int = 4
+    depth_max_height: int | None = DEFAULT_DEPTH_MAX_HEIGHT
     scene_detect: bool = True
     ema: bool | None = None
     codec: str = DEFAULT_CODEC
@@ -119,6 +122,8 @@ def resolve_job(job: Job) -> Job:
         raise ValueError("Strength must be positive.")
     if job.max_disparity_fraction <= 0:
         raise ValueError("The comfort clamp must be a positive fraction of the width.")
+    if job.depth_max_height is not None and job.depth_max_height < 0:
+        raise ValueError("Depth cap must be a positive height, or 0 for the source resolution.")
     return replace(
         job,
         baseline_mode=mode,

@@ -23,6 +23,8 @@ _LAYOUT_LABELS = {
 _METHODS = ("forward_inpaint", "row_flow_v3", "mlbw_l2", "forward_fill")
 _CODECS = ("hevc_nvenc", "libx264", "libx265")
 _PIX_FMTS = ("yuv420p", "yuv420p10le")
+_DEPTH_CAPS = ("1080p", "720p", "Native")
+_DEPTH_CAP_HEIGHT = {"1080p": 1080, "720p": 720, "Native": 0}
 
 
 def main() -> None:
@@ -61,6 +63,7 @@ class App:
         self.layout_var = tk.StringVar(value="full_sbs")
         self.codec_var = tk.StringVar(value=DEFAULT_CODEC)
         self.pix_fmt_var = tk.StringVar(value=DEFAULT_PIX_FMT)
+        self.depth_cap_var = tk.StringVar(value="1080p")
         self.strength_var = tk.StringVar(value="1.0")
         self.convergence_var = tk.StringVar(value="auto")
         self.fov_var = tk.StringVar(value="60")
@@ -135,7 +138,10 @@ class App:
         ttk.Combobox(encode, textvariable=self.codec_var, values=_CODECS, state="readonly", width=14).pack(side="left")
         ttk.Label(encode, text="Color depth").pack(side="left", padx=(16, 4))
         ttk.Combobox(encode, textvariable=self.pix_fmt_var, values=_PIX_FMTS, state="readonly", width=14).pack(side="left")
-        ttk.Label(encode, text="8-bit yuv420p, or 10-bit yuv420p10le").pack(side="left", padx=(12, 4))
+        ttk.Label(encode, text="Depth cap").pack(side="left", padx=(16, 4))
+        ttk.Combobox(encode, textvariable=self.depth_cap_var, values=_DEPTH_CAPS, state="readonly", width=8).pack(
+            side="left"
+        )
 
         checks = ttk.Frame(frame)
         checks.grid(row=10, column=0, columnspan=4, sticky="w")
@@ -241,6 +247,7 @@ class App:
             ema=bool(self.ema_var.get()),
             codec=self.codec_var.get(),
             pix_fmt=self.pix_fmt_var.get(),
+            depth_max_height=_DEPTH_CAP_HEIGHT[self.depth_cap_var.get()],
             max_fps=float(self.fps_var.get()),
             low_vram=bool(self.low_vram_var.get()),
             preview_seconds=preview_seconds,

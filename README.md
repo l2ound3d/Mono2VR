@@ -95,6 +95,8 @@ Relative models keep iw3's divergence (default 2) and convergence (default 0.5, 
 
 Depth Pro 2 video uses its buffered mode: 16-frame clips overlapping by 4. Overlaps are cross-faded in inverse depth with the ramp that leaves the endpoints out, then converted to meters with the focal length locked for that shot. The first clip estimates the focal length unless you passed one in. `DepthPro2Model` ignores iw3's `--depth-aa`. `infer` and `flush` accept the flag because that is the iw3 call signature, and they do not apply it. The overlap blend is the temporal filter.
 
+Depth Pro 2's inference height defaults to 1080 (`--depth-max-height`, or Depth cap in the window: `1080p`, `720p`, `Native`). A taller frame, such as 3840×2160, is downscaled for the network only (3840×2160 becomes 1920×1080). The focal length is scaled with the width, and the depth map is bilinearly upsampled back to the source size before the warp and `forward_inpaint`. The disparity is the same fraction of the frame it would be at native 4K. Frames that are already 1080 tall or shorter, including 1920×800, are not resized. `0` or Native leaves the source resolution unchanged.
+
 ## Output files
 
 | Layout | Suffix |

@@ -145,6 +145,7 @@ def _prepare_model(model, spec, job: Job, settings: BaselineSettings) -> None:
             window=job.window,
             overlap=job.overlap,
             emit_positive=job.baseline_mode == "true",
+            depth_max_height=job.depth_max_height,
         )
     if job.baseline_mode != "true":
         return
