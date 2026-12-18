@@ -55,7 +55,7 @@ def convert(job: Job, progress=None, stop_event=None) -> list[Path]:
 
 def _log_job(job: Job) -> None:
     logger.info(
-        "Backend %s, %s mode, layout %s, method %s, encoder %s, %s, tensorrt %s",
+        "Backend %s, %s mode, layout %s, method %s, encoder %s, %s, tensorrt %s, container %s, tracks %s (subs %s)",
         job.backend,
         job.baseline_mode,
         job.layout,
@@ -63,6 +63,9 @@ def _log_job(job: Job) -> None:
         job.codec,
         job.pix_fmt,
         job.tensorrt,
+        job.container,
+        job.passthrough_tracks,
+        "on" if job.keep_subtitles else "off",
     )
     if job.baseline_mode == "true":
         screen = "auto" if job.convergence is None else f"{job.convergence:.2f} m"
@@ -121,10 +124,28 @@ def _convert_iw3(job: Job, files: list[Path], progress, stop_event) -> list[Path
         height, width, fps = _probe(video)
         settings = _settings_for(job, height, width)
         _prepare_model(model, spec, job, settings, status_callback=status_cb)
+        from mono2vr.audio import choose_container, probe_tracks
+
+        tracks = probe_tracks(video)
+        decision = choose_container(
+            tracks,
+            container_mode=job.container,
+            keep_subtitles=job.keep_subtitles,
+            passthrough_tracks=job.passthrough_tracks,
+        )
+        if decision.reason:
+            logger.info("%s", decision.reason)
         preview = job.preview_seconds is not None or job.preview_frame
-        output = job.output_dir / make_output_name(video.name, job.layout, preview=preview)
+        output = job.output_dir / make_output_name(video.name, job.layout, preview=preview, ext=decision.ext)
+        # iw3 writes MP4; when targeting MKV, render stereo video to work_dir then mux into final .mkv.
+        render_target = (
+            work_dir() / f"{output.parent.name}-{output.stem}.video.mp4"
+            if decision.ext != ".mp4"
+            else output
+        )
+        render_target.parent.mkdir(parents=True, exist_ok=True)
         args = parser.parse_args([])
-        _fill_args(args, job, settings, video, output, fps)
+        _fill_args(args, job, settings, video, render_target, fps)
         set_state_args(args, stop_event=stop_event, tqdm_fn=make_tqdm(progress), depth_model=model)
         logger.info(
             "%s: %dx%d, divergence %.3f, focal %s",
@@ -135,11 +156,17 @@ def _convert_iw3(job: Job, files: list[Path], progress, stop_event) -> list[Path
             "estimated by Depth Pro 2" if settings.focal_px is None else f"{settings.focal_px:.1f} px",
         )
         iw3_main(args)
-        if stop_event is not None and stop_event.is_set() and not output.is_file():
+        if stop_event is not None and stop_event.is_set() and not render_target.is_file():
             break
+        if not render_target.is_file():
+            raise RuntimeError(f"iw3 did not write {render_target}")
+        try:
+            _remux_audio(render_target, output, video, job, tracks=tracks, decision=decision)
+        finally:
+            if render_target != output and render_target.exists():
+                render_target.unlink()
         if not output.is_file():
-            raise RuntimeError(f"iw3 did not write {output}")
-        _remux_audio(output, video, job)
+            raise RuntimeError(f"Muxing did not write {output}")
         if preview:
             png = output.with_suffix(".png")
             _save_first_frame(output, png)
@@ -258,42 +285,72 @@ def _preview_end(job: Job, fps: float) -> float | None:
     return None
 
 
-def _remux_audio(output: Path, source: Path, job: Job) -> None:
+def _remux_audio(
+    video_path: Path,
+    output: Path,
+    source: Path,
+    job: Job,
+    *,
+    tracks=None,
+    decision=None,
+) -> None:
     from mono2vr.audio import aligned_audio_span, encoded_origin_seconds, remux_with_source_audio, video_duration_seconds
 
-    scratch = work_dir() / f"{output.parent.name}-{output.stem}.mux.mp4"
+    scratch = work_dir() / f"{output.parent.name}-{output.stem}.mux{output.suffix}"
     audio_start = None
     audio_end = None
     partial = job.preview_seconds is not None or job.preview_frame or bool(job.start_time)
     if partial:
-        duration = video_duration_seconds(output)
+        duration = video_duration_seconds(video_path)
         if duration > 0:
             origin = encoded_origin_seconds(source, _parse_timestamp(job.start_time) if job.start_time else None)
             audio_start, audio_end = aligned_audio_span(origin, duration)
-            logger.info("Audio %.2f s to %.2f s of the source, matching the frames written.", audio_start, audio_end)
+            logger.info("Audio/subtitles %.2f s to %.2f s of the source, matching the frames written.", audio_start, audio_end)
         else:
-            logger.warning("The written video duration could not be read, so the full source audio was copied.")
+            logger.warning("The written video duration could not be read, so the full source tracks were copied.")
     try:
         status = remux_with_source_audio(
-            output,
+            video_path,
             source,
             output,
             scratch,
             audio_start=audio_start,
             audio_end=audio_end,
+            container=job.container,
+            keep_subtitles=job.keep_subtitles,
+            passthrough_tracks=job.passthrough_tracks,
+            decision=decision,
+            tracks=tracks,
         )
     except Exception as exc:
-        logger.warning("Could not copy the source audio (%s). The file keeps the audio iw3 wrote.", exc)
         if scratch.exists():
             scratch.unlink()
+        if video_path != output:
+            raise
+        logger.warning("Could not copy the source tracks (%s). The file keeps what iw3 wrote.", exc)
         return
     if status == "copied":
+        n_audio = len(decision.selected_audio) if decision is not None else 0
+        n_subs = len(decision.selected_subtitles) if decision is not None else 0
+        n_chap = (tracks.chapters if tracks is not None and audio_start is None else 0)
         if audio_start is not None:
-            logger.info("Copied the source audio for the frames that were written.")
+            logger.info(
+                "Copied %d audio track(s) and %d subtitle track(s) for the frames written.",
+                n_audio,
+                n_subs,
+            )
         else:
-            logger.info("Copied the source audio unchanged.")
+            logger.info(
+                "Preserved %d audio track(s), %d subtitle track(s), %d chapter(s) in %s.",
+                n_audio,
+                n_subs,
+                n_chap,
+                output.suffix,
+            )
+    elif status == "stripped":
+        logger.info("Passthrough disabled; wrote video-only %s.", output.suffix)
     else:
-        logger.info("The source has no audio stream.")
+        logger.info("The source has no audio or subtitle tracks.")
 
 
 def _save_first_frame(video: Path, png: Path) -> None:
@@ -370,3 +427,4 @@ def _parse_timestamp(text: str) -> float:
     if len(parts) == 1:
         return parts[0]
     raise ValueError(f"Could not read a timestamp from {text!r}.")
+

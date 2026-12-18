@@ -13,7 +13,7 @@ import av
 import numpy as np
 from PIL import Image
 
-from mono2vr.audio import remux_with_source_audio
+from mono2vr.audio import choose_container, probe_tracks, remux_with_source_audio
 from mono2vr.disparity import (
     BaselineSettings,
     eye_pixel_shifts,
@@ -57,8 +57,15 @@ def render_sbs_frame(rgb: np.ndarray, settings: BaselineSettings, layout: str, z
 
 
 def convert_mock(job: Job, video: Path, progress=None, stop_event=None) -> Path:
+    tracks = probe_tracks(video)
+    decision = choose_container(
+        tracks,
+        container_mode=job.container,
+        keep_subtitles=job.keep_subtitles,
+        passthrough_tracks=job.passthrough_tracks,
+    )
     preview = job.preview_seconds is not None or job.preview_frame
-    output = Path(job.output_dir) / make_output_name(video.name, job.layout, preview=preview)
+    output = Path(job.output_dir) / make_output_name(video.name, job.layout, preview=preview, ext=decision.ext)
     output.parent.mkdir(parents=True, exist_ok=True)
     frames = _decode(video, job, stop_event)
     if not frames:
@@ -78,17 +85,39 @@ def convert_mock(job: Job, video: Path, progress=None, stop_event=None) -> Path:
     stereo = [render_sbs_frame(frame, settings, job.layout) for frame in frames]
     if progress is not None:
         progress(len(stereo), len(stereo), "mock stereo")
-    _write_video(output, stereo, _fps(video))
+    render_target = (
+        work_dir() / f"{output.parent.name}-{output.stem}.video.mp4"
+        if decision.ext != ".mp4"
+        else output
+    )
+    render_target.parent.mkdir(parents=True, exist_ok=True)
+    _write_video(render_target, stereo, _fps(video))
     if job.preview_frame or job.preview_seconds is not None:
         png = output.with_suffix(".png")
         Image.fromarray(stereo[0]).save(png)
-    scratch = work_dir() / f"{output.parent.name}-{output.stem}.mux.mp4"
+    scratch = work_dir() / f"{output.parent.name}-{output.stem}.mux{output.suffix}"
     audio_start = None
     audio_end = None
     if job.preview_seconds is not None or job.preview_frame:
         rate = _fps(video)
         audio_start, audio_end = 0.0, len(stereo) / rate
-    remux_with_source_audio(output, video, output, scratch, audio_start=audio_start, audio_end=audio_end)
+    try:
+        remux_with_source_audio(
+            render_target,
+            video,
+            output,
+            scratch,
+            audio_start=audio_start,
+            audio_end=audio_end,
+            container=job.container,
+            keep_subtitles=job.keep_subtitles,
+            passthrough_tracks=job.passthrough_tracks,
+            decision=decision,
+            tracks=tracks,
+        )
+    finally:
+        if render_target != output and render_target.exists():
+            render_target.unlink()
     return output
 
 
@@ -213,3 +242,4 @@ def _write_tone(container, audio_stream, seconds: float) -> None:
 def _even(frame: np.ndarray) -> np.ndarray:
     height, width = frame.shape[:2]
     return np.ascontiguousarray(frame[: height - (height % 2), : width - (width % 2)])
+

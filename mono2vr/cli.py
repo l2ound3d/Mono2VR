@@ -14,7 +14,11 @@ from mono2vr.job import (
     DEFAULT_INPAINT_MASK_FEATHER,
     DEFAULT_METHOD,
     DEFAULT_PIX_FMT,
+    CONTAINER_MODES,
+    DEFAULT_CONTAINER,
+    DEFAULT_PASSTHROUGH_TRACKS,
     DEFAULT_TENSORRT,
+    PASSTHROUGH_MODES,
     TENSORRT_MODES,
     Job,
     parse_convergence,
@@ -158,6 +162,35 @@ def build_parser() -> argparse.ArgumentParser:
         choices=TENSORRT_MODES,
         help="TensorRT 11.5 acceleration for Depth Pro 2 and infill: auto (default), on, or off.",
     )
+    parser.add_argument(
+        "--container",
+        default=DEFAULT_CONTAINER,
+        choices=CONTAINER_MODES,
+        help=(
+            "Output container: auto (default; MP4 when compatible, MKV for TrueHD/DTS/FLAC/ASS/PGS), "
+            "mp4, or mkv."
+        ),
+    )
+    subs = parser.add_mutually_exclusive_group()
+    subs.add_argument(
+        "--keep-subtitles",
+        dest="keep_subtitles",
+        action="store_true",
+        help="Preserve subtitle tracks from the source video (default).",
+    )
+    subs.add_argument(
+        "--no-subtitles",
+        dest="keep_subtitles",
+        action="store_false",
+        help="Drop subtitle tracks from the output.",
+    )
+    parser.set_defaults(keep_subtitles=True)
+    parser.add_argument(
+        "--passthrough-tracks",
+        default=DEFAULT_PASSTHROUGH_TRACKS,
+        choices=PASSTHROUGH_MODES,
+        help="Source audio/subtitle tracks to preserve: all (default), default, or none.",
+    )
     parser.add_argument("--preview-seconds", type=float, default=None, help="Encode only this many seconds.")
     parser.add_argument("--preview-frame", action="store_true", help="Encode a short preview and save a PNG of the first frame.")
     parser.add_argument("--start-time", default=None, help="Start at this offset. Seconds, or hh:mm:ss.")
@@ -221,6 +254,9 @@ def main(argv: list[str] | None = None) -> int:
         preview_frame=args.preview_frame,
         start_time=_as_timestamp(args.start_time) if args.start_time else None,
         tensorrt=args.tensorrt,
+        container=args.container,
+        keep_subtitles=args.keep_subtitles,
+        passthrough_tracks=args.passthrough_tracks,
     )
     try:
         written = convert(job)
@@ -242,3 +278,4 @@ def _as_timestamp(text: str) -> str:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

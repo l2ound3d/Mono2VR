@@ -24,7 +24,11 @@ from mono2vr.job import (
     DEFAULT_INPAINT_MASK_FEATHER,
     DEFAULT_METHOD,
     DEFAULT_PIX_FMT,
+    CONTAINER_MODES,
+    DEFAULT_CONTAINER,
+    DEFAULT_PASSTHROUGH_TRACKS,
     DEFAULT_TENSORRT,
+    PASSTHROUGH_MODES,
     TENSORRT_MODES,
     Job,
     parse_convergence,
@@ -225,6 +229,11 @@ def defaults_payload() -> dict:
         "tensorrt": DEFAULT_TENSORRT,
         "tensorrt_modes": list(TENSORRT_MODES),
         "tensorrt_available": _tensorrt_available(),
+        "container": DEFAULT_CONTAINER,
+        "containers": list(CONTAINER_MODES),
+        "keep_subtitles": True,
+        "passthrough_tracks": DEFAULT_PASSTHROUGH_TRACKS,
+        "passthrough_modes": list(PASSTHROUGH_MODES),
         "qualities": dict(QUALITY_BACKENDS),
         "backends": [
             {"id": item.id, "label": item.label, "metric": item.metric, "license_note": item.license_note}
@@ -252,6 +261,9 @@ def probe_payload(path: Path) -> dict:
     if not path.is_file():
         raise FileNotFoundError(path)
     info = probe_media(path)
+    tracks = _safe_probe_tracks(path)
+    from mono2vr.audio import format_tracks_summary
+
     return {
         "path": str(path.resolve()),
         "name": path.name,
@@ -260,6 +272,10 @@ def probe_payload(path: Path) -> dict:
         "fps": info.fps,
         "duration_s": info.duration_s,
         "thumb": write_thumbnail(path, info.duration_s),
+        "audio_tracks": len(tracks.audio),
+        "subtitle_tracks": len(tracks.subtitles),
+        "chapters": tracks.chapters,
+        "tracks_summary": format_tracks_summary(tracks),
     }
 
 
@@ -300,6 +316,9 @@ def job_from_message(message: dict, preview: bool) -> Job:
         inpaint_mask_feather=int(message.get("inpaint_mask_feather", DEFAULT_INPAINT_MASK_FEATHER)),
         preview_seconds=5.0 if preview else None,
         tensorrt=str(message.get("tensorrt") or DEFAULT_TENSORRT),
+        container=str(message.get("container") or DEFAULT_CONTAINER),
+        keep_subtitles=bool(message.get("keep_subtitles", True)),
+        passthrough_tracks=str(message.get("passthrough_tracks") or DEFAULT_PASSTHROUGH_TRACKS),
     )
 
 
@@ -326,3 +345,13 @@ def _tensorrt_available() -> bool:
     from mono2vr.trt import trt_available
 
     return trt_available()
+
+
+
+def _safe_probe_tracks(path: Path):
+    from mono2vr.audio import SourceTracks, probe_tracks
+
+    try:
+        return probe_tracks(path)
+    except Exception:
+        return SourceTracks()

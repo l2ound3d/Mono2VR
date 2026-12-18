@@ -15,6 +15,13 @@ const CODEC_LABEL = {
 };
 const CODEC_SHORT = { hevc_nvenc: "HEVC", libx265: "HEVC", libx264: "H.264", h264_nvenc: "H.264" };
 const TENSORRT_LABEL = { auto: "Auto", on: "On", off: "Off" };
+const CONTAINER_LABEL = { auto: "Auto (MP4 / MKV)", mp4: "MP4", mkv: "MKV" };
+const TRACKS_LABEL = {
+  all: "All audio & subs",
+  all_no_subs: "All audio (no subs)",
+  default: "Default tracks",
+  none: "Video only",
+};
 const METHOD_LABEL = {
   forward_inpaint: "AI Inpaint",
   row_flow_v3: "Row flow",
@@ -42,6 +49,10 @@ const state = {
   tensorrt: "auto",
   tensorrtModes: ["auto", "on", "off"],
   tensorrtAvailable: false,
+  container: "auto",
+  containers: ["auto", "mp4", "mkv"],
+  tracksMode: "all",
+  tracksModes: ["all", "all_no_subs", "default", "none"],
   view: "sbs",
   gpuName: null,
   backends: [
@@ -119,6 +130,9 @@ function summaryText() {
   if (state.tensorrt === "on" || (state.tensorrt === "auto" && state.tensorrtAvailable)) {
     parts.push("TensorRT");
   }
+  if (state.container && state.container !== "auto") {
+    parts.push(state.container.toUpperCase());
+  }
   return parts.join(" · ");
 }
 
@@ -157,10 +171,11 @@ function detail(item) {
     if (item.eta != null) extras.push(clock(item.eta) + " left");
     return [target.trim(), ...extras].join(" · ");
   }
-  if (item.status === "done") return target.trim();
+  const base = item.tracksSummary ? target.trim() + " · " + item.tracksSummary : target.trim();
+  if (item.status === "done") return base;
   if (item.status === "error") return item.error || "Something went wrong";
   if (item.status === "canceled") return "Canceled";
-  return target.trim() + " · Waiting";
+  return base + " · Waiting";
 }
 
 function toast(text) {
@@ -402,6 +417,7 @@ async function addPaths(paths) {
       height: info.height,
       fps: info.fps,
       duration: info.duration_s,
+      tracksSummary: info.tracks_summary || "",
       thumb: info.thumb,
       thumbUrl: "",
       status: "queued",
@@ -447,6 +463,9 @@ function jobPayload(item, cmd) {
     inpaint_mask_dilation: Number(state.dilation) || 0,
     inpaint_mask_feather: Number(state.feather) || 0,
     tensorrt: state.tensorrt,
+    container: state.container,
+    passthrough_tracks: state.tracksMode === "all_no_subs" ? "all" : state.tracksMode,
+    keep_subtitles: state.tracksMode !== "all_no_subs" && state.tracksMode !== "none",
   };
 }
 
@@ -683,6 +702,8 @@ function paintFields() {
   fillSelect($("cap"), ["1080p", "720p", "Native"], state.depthCap, (item) => item);
   fillSelect($("layout"), state.layouts, state.layout, (item) => LAYOUT_LABEL[item] || item);
   fillSelect($("tensorrt"), state.tensorrtModes, state.tensorrt, (item) => TENSORRT_LABEL[item] || item);
+  fillSelect($("container"), state.containers, state.container, (item) => CONTAINER_LABEL[item] || item);
+  fillSelect($("tracks"), state.tracksModes, state.tracksMode, (item) => TRACKS_LABEL[item] || item);
 }
 
 function applyDefaults(data) {
@@ -699,6 +720,12 @@ function applyDefaults(data) {
   state.tensorrt = data.tensorrt || state.tensorrt;
   if (data.tensorrt_modes) state.tensorrtModes = data.tensorrt_modes;
   state.tensorrtAvailable = Boolean(data.tensorrt_available);
+  state.container = data.container || state.container;
+  if (data.containers) state.containers = data.containers;
+  if (data.passthrough_tracks === "none") state.tracksMode = "none";
+  else if (data.passthrough_tracks === "default") state.tracksMode = "default";
+  else if (data.keep_subtitles === false) state.tracksMode = "all_no_subs";
+  else state.tracksMode = "all";
   state.gpuName = data.gpu_name || null;
   if (data.backends) {
     state.backends = data.backends;
@@ -812,6 +839,14 @@ function wire() {
     state.tensorrt = $("tensorrt").value;
     renderControls();
   });
+  $("container").addEventListener("change", () => {
+    state.container = $("container").value;
+    renderControls();
+  });
+  $("tracks").addEventListener("change", () => {
+    state.tracksMode = $("tracks").value;
+    renderControls();
+  });
   $("play").addEventListener("click", () => {
     const video = $("player");
     if (!video.src) return;
@@ -892,3 +927,4 @@ if (new URLSearchParams(location.search).has("demo")) {
     .then(applyDefaults)
     .catch((err) => toast(err.message));
 }
+

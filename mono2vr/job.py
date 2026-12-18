@@ -26,6 +26,10 @@ DEFAULT_INPAINT_MASK_DILATION = 2
 DEFAULT_INPAINT_MASK_FEATHER = 2
 DEFAULT_TENSORRT = "auto"
 TENSORRT_MODES = ("auto", "on", "off")
+DEFAULT_CONTAINER = "auto"
+CONTAINER_MODES = ("auto", "mp4", "mkv")
+DEFAULT_PASSTHROUGH_TRACKS = "all"
+PASSTHROUGH_MODES = ("all", "default", "none")
 
 logger = logging.getLogger("mono2vr")
 
@@ -66,6 +70,9 @@ class Job:
     edge_dilation: tuple[int, int] = (2, 1)
     start_time: str | None = None
     tensorrt: str = DEFAULT_TENSORRT
+    container: str = DEFAULT_CONTAINER
+    keep_subtitles: bool = True
+    passthrough_tracks: str = DEFAULT_PASSTHROUGH_TRACKS
 
 
 def parse_convergence(text: str | None) -> float | None:
@@ -137,6 +144,14 @@ def resolve_job(job: Job) -> Job:
     tensorrt = str(job.tensorrt or DEFAULT_TENSORRT).strip().lower()
     if tensorrt not in TENSORRT_MODES:
         raise ValueError(f"TensorRT mode must be one of {', '.join(TENSORRT_MODES)}, got {job.tensorrt!r}.")
+    container = str(job.container or DEFAULT_CONTAINER).strip().lower()
+    if container not in CONTAINER_MODES:
+        raise ValueError(f"Container must be one of {', '.join(CONTAINER_MODES)}, got {job.container!r}.")
+    passthrough = str(job.passthrough_tracks or DEFAULT_PASSTHROUGH_TRACKS).strip().lower()
+    if passthrough not in PASSTHROUGH_MODES:
+        raise ValueError(
+            f"Passthrough tracks must be one of {', '.join(PASSTHROUGH_MODES)}, got {job.passthrough_tracks!r}."
+        )
     return replace(
         job,
         baseline_mode=mode,
@@ -145,6 +160,9 @@ def resolve_job(job: Job) -> Job:
         ema=bool(ema),
         codec=resolve_codec(job.codec),
         tensorrt=tensorrt,
+        container=container,
+        keep_subtitles=bool(job.keep_subtitles),
+        passthrough_tracks=passthrough,
     )
 
 
