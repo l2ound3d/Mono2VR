@@ -14,6 +14,7 @@ const CODEC_LABEL = {
   h264_nvenc: "H.264 NVENC",
 };
 const CODEC_SHORT = { hevc_nvenc: "HEVC", libx265: "HEVC", libx264: "H.264", h264_nvenc: "H.264" };
+const TENSORRT_LABEL = { auto: "Auto", on: "On", off: "Off" };
 const METHOD_LABEL = {
   forward_inpaint: "AI Inpaint",
   row_flow_v3: "Row flow",
@@ -38,6 +39,9 @@ const state = {
   convergence: "auto",
   dilation: 2,
   feather: 2,
+  tensorrt: "auto",
+  tensorrtModes: ["auto", "on", "off"],
+  tensorrtAvailable: false,
   view: "sbs",
   gpuName: null,
   backends: [
@@ -57,6 +61,8 @@ const state = {
 };
 
 let activeItem = null;
+let activeStartedMs = 0;
+let elapsedTimer = 0;
 let anaTimer = 0;
 const $ = (id) => document.getElementById(id);
 
@@ -103,13 +109,17 @@ function boostText() {
 function summaryText() {
   const bit = String(state.pixFmt).includes("10") ? "10-bit" : "8-bit";
   const cap = state.depthCap === "Native" ? "native depth" : state.depthCap + " cap";
-  return [
+  const parts = [
     CODEC_LABEL[state.codec] || state.codec,
     bit,
     cap,
     LAYOUT_LABEL[state.layout] || state.layout,
     METHOD_LABEL[state.method] || state.method,
-  ].join(" · ");
+  ];
+  if (state.tensorrt === "on" || (state.tensorrt === "auto" && state.tensorrtAvailable)) {
+    parts.push("TensorRT");
+  }
+  return parts.join(" · ");
 }
 
 function headline() {
@@ -132,8 +142,18 @@ function detail(item) {
   const label = resolutionLabel(item.width, item.height) || "Video";
   const target = label + " → " + (LAYOUT_LABEL[state.layout] || state.layout) + " " + (CODEC_SHORT[state.codec] || "");
   if (item.busy || item.status === "converting") {
+    const compiling = item.stage && /compil/i.test(item.stage) && (!item.done || item.progress == null);
+    if (compiling) {
+      const parts = [item.stage];
+      if (item.elapsed != null) parts.push(clock(item.elapsed) + " elapsed");
+      return parts.join(" · ");
+    }
     const extras = [];
+    if (item.done != null && item.total) {
+      extras.push(item.done + "/" + item.total + " frames");
+    }
     if (item.rate) extras.push(Number(item.rate).toFixed(1) + " fps");
+    if (item.elapsed != null) extras.push(clock(item.elapsed) + " elapsed");
     if (item.eta != null) extras.push(clock(item.eta) + " left");
     return [target.trim(), ...extras].join(" · ");
   }
@@ -310,7 +330,9 @@ function statusNode(item) {
     spin.className = "spin";
     wrap.appendChild(spin);
     label.className = "st blue";
-    label.textContent = "Converting";
+    label.textContent = item.stage && /compil/i.test(item.stage) && (!item.done || item.progress == null)
+      ? "Compiling TRT"
+      : "Converting";
   } else if (item.status === "done") {
     const check = document.createElement("div");
     check.className = "gcheck";
@@ -386,6 +408,10 @@ async function addPaths(paths) {
       progress: null,
       rate: null,
       eta: null,
+      elapsed: null,
+      done: null,
+      total: null,
+      stage: "",
       output: null,
       preview: null,
       error: "",
@@ -420,6 +446,7 @@ function jobPayload(item, cmd) {
     convergence: state.convergence || "auto",
     inpaint_mask_dilation: Number(state.dilation) || 0,
     inpaint_mask_feather: Number(state.feather) || 0,
+    tensorrt: state.tensorrt,
   };
 }
 
@@ -433,15 +460,35 @@ async function bridge(request) {
   return result;
 }
 
+function startElapsedTicker(item) {
+  stopElapsedTicker();
+  activeStartedMs = Date.now();
+  item.elapsed = 0;
+  elapsedTimer = setInterval(() => {
+    if (!activeItem) return;
+    activeItem.elapsed = (Date.now() - activeStartedMs) / 1000;
+    renderQueue();
+  }, 1000);
+}
+
+function stopElapsedTicker() {
+  if (elapsedTimer) clearInterval(elapsedTimer);
+  elapsedTimer = 0;
+}
+
 async function runPreview() {
   const item = selected();
   if (!item || state.running) return;
   state.running = true;
   item.busy = true;
-  item.progress = 0;
+  item.progress = null;
   item.rate = null;
   item.eta = null;
+  item.done = 0;
+  item.total = null;
+  item.stage = "";
   activeItem = item;
+  startElapsedTicker(item);
   render();
   try {
     const result = await bridge(jobPayload(item, "preview"));
@@ -455,6 +502,7 @@ async function runPreview() {
       toast(err.message);
     }
   }
+  stopElapsedTicker();
   item.busy = false;
   item.progress = null;
   activeItem = null;
@@ -479,9 +527,15 @@ async function runQueue() {
     if (item.status !== "queued") continue;
     item.status = "converting";
     item.busy = true;
-    item.progress = 0;
+    item.progress = null;
+    item.rate = null;
+    item.eta = null;
+    item.done = 0;
+    item.total = null;
+    item.stage = "";
     item.error = "";
     activeItem = item;
+    startElapsedTicker(item);
     render();
     try {
       const result = await bridge(jobPayload(item, "convert"));
@@ -495,6 +549,7 @@ async function runQueue() {
     } catch (err) {
       item.status = err.canceled ? "canceled" : "error";
       item.error = err.message || "";
+      stopElapsedTicker();
       item.busy = false;
       activeItem = null;
       render();
@@ -505,6 +560,7 @@ async function runQueue() {
       }
       continue;
     }
+    stopElapsedTicker();
     item.busy = false;
   }
   activeItem = null;
@@ -626,6 +682,7 @@ function paintFields() {
   fillSelect($("pix"), state.pixFmts, state.pixFmt, (item) => (String(item).includes("10") ? "10-bit" : "8-bit"));
   fillSelect($("cap"), ["1080p", "720p", "Native"], state.depthCap, (item) => item);
   fillSelect($("layout"), state.layouts, state.layout, (item) => LAYOUT_LABEL[item] || item);
+  fillSelect($("tensorrt"), state.tensorrtModes, state.tensorrt, (item) => TENSORRT_LABEL[item] || item);
 }
 
 function applyDefaults(data) {
@@ -639,6 +696,9 @@ function applyDefaults(data) {
   state.convergence = data.convergence || "auto";
   state.dilation = data.inpaint_mask_dilation == null ? 2 : data.inpaint_mask_dilation;
   state.feather = data.inpaint_mask_feather == null ? 2 : data.inpaint_mask_feather;
+  state.tensorrt = data.tensorrt || state.tensorrt;
+  if (data.tensorrt_modes) state.tensorrtModes = data.tensorrt_modes;
+  state.tensorrtAvailable = Boolean(data.tensorrt_available);
   state.gpuName = data.gpu_name || null;
   if (data.backends) {
     state.backends = data.backends;
@@ -748,6 +808,10 @@ function wire() {
   $("feather").addEventListener("change", () => {
     state.feather = Math.max(0, Number($("feather").value) || 0);
   });
+  $("tensorrt").addEventListener("change", () => {
+    state.tensorrt = $("tensorrt").value;
+    renderControls();
+  });
   $("play").addEventListener("click", () => {
     const video = $("player");
     if (!video.src) return;
@@ -779,6 +843,10 @@ function wire() {
     activeItem.progress = data.percent;
     activeItem.rate = data.fps;
     activeItem.eta = data.eta_s;
+    if (data.elapsed_s != null) activeItem.elapsed = data.elapsed_s;
+    if (data.done != null) activeItem.done = data.done;
+    if (data.total !== undefined) activeItem.total = data.total;
+    if (data.stage != null) activeItem.stage = data.stage;
     render();
   }).catch(() => {});
   listen("files-dropped", (event) => {

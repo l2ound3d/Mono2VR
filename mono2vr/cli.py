@@ -14,6 +14,8 @@ from mono2vr.job import (
     DEFAULT_INPAINT_MASK_FEATHER,
     DEFAULT_METHOD,
     DEFAULT_PIX_FMT,
+    DEFAULT_TENSORRT,
+    TENSORRT_MODES,
     Job,
     parse_convergence,
 )
@@ -150,6 +152,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-fps", type=float, default=120.0, help="Do not drop 60 fps sources. Default: 120.")
     parser.add_argument("--gpu", type=int, default=0, help="GPU index. -1 is the CPU.")
     parser.add_argument("--low-vram", action="store_true")
+    parser.add_argument(
+        "--tensorrt",
+        default=DEFAULT_TENSORRT,
+        choices=TENSORRT_MODES,
+        help="TensorRT 11.5 acceleration for Depth Pro 2 and infill: auto (default), on, or off.",
+    )
     parser.add_argument("--preview-seconds", type=float, default=None, help="Encode only this many seconds.")
     parser.add_argument("--preview-frame", action="store_true", help="Encode a short preview and save a PNG of the first frame.")
     parser.add_argument("--start-time", default=None, help="Start at this offset. Seconds, or hh:mm:ss.")
@@ -212,6 +220,7 @@ def main(argv: list[str] | None = None) -> int:
         preview_seconds=args.preview_seconds,
         preview_frame=args.preview_frame,
         start_time=_as_timestamp(args.start_time) if args.start_time else None,
+        tensorrt=args.tensorrt,
     )
     try:
         written = convert(job)

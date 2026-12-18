@@ -14,6 +14,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+tensorrt = ["tensorrt-cu12", "onnx", "onnxscript"]
 
 [project.scripts]
 mono2vr = "mono2vr.cli:main"

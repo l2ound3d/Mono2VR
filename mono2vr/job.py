@@ -24,6 +24,8 @@ DEFAULT_DEPTH_MAX_HEIGHT = 1080
 # Cleaner mask for forward_inpaint. 0 disables that half of it.
 DEFAULT_INPAINT_MASK_DILATION = 2
 DEFAULT_INPAINT_MASK_FEATHER = 2
+DEFAULT_TENSORRT = "auto"
+TENSORRT_MODES = ("auto", "on", "off")
 
 logger = logging.getLogger("mono2vr")
 
@@ -63,6 +65,7 @@ class Job:
     preview_frame: bool = False
     edge_dilation: tuple[int, int] = (2, 1)
     start_time: str | None = None
+    tensorrt: str = DEFAULT_TENSORRT
 
 
 def parse_convergence(text: str | None) -> float | None:
@@ -131,6 +134,9 @@ def resolve_job(job: Job) -> Job:
         raise ValueError("Depth cap must be a positive height, or 0 for the source resolution.")
     if job.inpaint_mask_dilation < 0 or job.inpaint_mask_feather < 0:
         raise ValueError("Inpaint mask dilation and feather must be zero or a positive pixel count.")
+    tensorrt = str(job.tensorrt or DEFAULT_TENSORRT).strip().lower()
+    if tensorrt not in TENSORRT_MODES:
+        raise ValueError(f"TensorRT mode must be one of {', '.join(TENSORRT_MODES)}, got {job.tensorrt!r}.")
     return replace(
         job,
         baseline_mode=mode,
@@ -138,6 +144,7 @@ def resolve_job(job: Job) -> Job:
         convergence=None if convergence is None else float(convergence),
         ema=bool(ema),
         codec=resolve_codec(job.codec),
+        tensorrt=tensorrt,
     )
 
 

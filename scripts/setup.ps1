@@ -132,6 +132,12 @@ if ($LASTEXITCODE -ne 0) {
 $Site = (& $VenvPy -c "import sysconfig; print(sysconfig.get_paths()['purelib'])").Trim()
 Copy-Item -Force (Join-Path $Project "scripts\sitecustomize.py") (Join-Path $Site "sitecustomize.py")
 
+Write-Host "== TensorRT 11.5 (optional CUDA acceleration)"
+& $VenvPy -m pip install --upgrade-strategy only-if-needed tensorrt-cu12 onnx onnxscript
+if ($LASTEXITCODE -ne 0) {
+    Write-Warning "TensorRT 11.5 could not be installed; Mono2VR will automatically fall back to PyTorch."
+}
+
 Write-Host "== inpaint weights"
 & $VenvPy -c "from mono2vr.inpaint_cache import ensure_inpaint_weights; ensure_inpaint_weights()"
 if ($LASTEXITCODE -ne 0) {

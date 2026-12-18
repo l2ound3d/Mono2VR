@@ -9,12 +9,17 @@ cache before this module is imported).
 
 from __future__ import annotations
 
+import gc
+import logging
+
 import torch
 
 from iw3.base_depth_model import BaseDepthModel
 
 from mono2vr.clips import OverlapClipBlender
 from mono2vr.depth_limit import pack_meters, predict_depth_clip
+
+logger = logging.getLogger("mono2vr")
 
 _PRESET = {
     "DP2_S": "depthpro2-s",
@@ -46,6 +51,13 @@ class DepthPro2Model(BaseDepthModel):
         self._mono2vr_edge = (0, 0)
         self._depth_max_height: int | None = 1080
         self._logged_caps: set[tuple[int, int, int, int]] = set()
+        self._tensorrt: str = "auto"
+        self._trt_status_cb = None
+        self._trt_runner = None
+        self._trt_key: tuple[int, int, int] | None = None
+        self._trt_failed: bool = False
+        self._fov_module = None
+        self._loaded_device = None
 
     def configure_baseline(
         self,
@@ -54,6 +66,8 @@ class DepthPro2Model(BaseDepthModel):
         overlap: int = 4,
         emit_positive: bool = True,
         depth_max_height: int | None = 1080,
+        tensorrt: str = "auto",
+        status_callback=None,
     ) -> None:
         self._settings = settings
         self._user_focal = settings.focal_px
@@ -63,6 +77,9 @@ class DepthPro2Model(BaseDepthModel):
         self._depth_max_height = None if depth_max_height is None or depth_max_height <= 0 else int(depth_max_height)
         self._logged_caps = set()
         self._blender = OverlapClipBlender(window, overlap)
+        self._tensorrt = str(tensorrt or "auto").strip().lower()
+        self._trt_status_cb = status_callback
+        self._trt_failed = False
 
     @classmethod
     def get_name(cls):
@@ -115,10 +132,17 @@ class DepthPro2Model(BaseDepthModel):
     def is_video_supported(self):
         return True
 
+    def loaded(self):
+        return self.model is not None or self._trt_runner is not None
+
     def compile(self):
         return None
 
     def clear_compiled_model(self):
+        if self._trt_runner is not None:
+            self._trt_runner.close()
+            self._trt_runner = None
+            self._trt_key = None
         return None
 
     def load_model(self, model_type, resolution=None, device=None):
@@ -140,7 +164,85 @@ class DepthPro2Model(BaseDepthModel):
                 f"DP2_S forward before using a larger preset. ({exc})"
             ) from exc
         self.nn = model
+        self._loaded_device = device
         return model
+
+    def _release_pytorch_model(self) -> None:
+        """Drop PyTorch Depth Pro 2 weights from GPU VRAM after TRT is ready."""
+        if self.nn is not None and getattr(self.nn, "fov", None) is not None and self._fov_module is None:
+            try:
+                self._fov_module = self.nn.fov.to("cpu").eval()
+            except Exception:
+                self._fov_module = None
+        self.nn = None
+        self.model = None
+
+    def _ensure_pytorch_model(self):
+        if self.nn is None:
+            dev = self._loaded_device if self._loaded_device is not None else self.device
+            self.model = self.load_model(self.model_type, device=dev).to(dev).eval()
+        return self.nn
+
+    def estimate_focal_px(self, batch: torch.Tensor) -> float | None:
+        """Estimate focal length in pixels for ``batch`` using Depth Pro 2's FoV head."""
+        if self.nn is not None and getattr(self.nn, "fov", None) is not None:
+            with torch.no_grad():
+                focal = self.nn.fov.focal_length_px(batch)
+            return None if focal is None else float(focal.detach().float().cpu())
+        if self._fov_module is not None:
+            try:
+                self._fov_module.to(batch.device)
+                with torch.no_grad():
+                    focal = self._fov_module.focal_length_px(batch)
+                return None if focal is None else float(focal.detach().float().cpu())
+            finally:
+                self._fov_module.to("cpu")
+                torch.cuda.empty_cache()
+        return None
+
+    def get_trt_runner(self, *, clip_t: int, infer_h: int, infer_w: int, h_pad: int, w_pad: int):
+        from mono2vr.trt import build_or_load_dp2_runner
+
+        key = (int(clip_t), int(h_pad), int(w_pad))
+        if self._trt_runner is not None and self._trt_key == key:
+            return self._trt_runner
+
+        if self._trt_runner is not None:
+            self._trt_runner.close()
+            self._trt_runner = None
+            self._trt_key = None
+            gc.collect()
+            torch.cuda.empty_cache()
+
+        preset = _PRESET[self.model_type]
+        from mono2vr.trt import _DP2_PRECISION_TAG, _device_index, engine_cache_path, gpu_tag
+
+        engine_path = engine_cache_path(
+            model_id=preset,
+            precision_tag=_DP2_PRECISION_TAG,
+            batch_or_t=clip_t,
+            h_pad=h_pad,
+            w_pad=w_pad,
+            gpu=gpu_tag(_device_index(self.device)),
+        )
+        if not (engine_path.is_file() and engine_path.stat().st_size > 0):
+            self._ensure_pytorch_model()
+
+        runner = build_or_load_dp2_runner(
+            preset=preset,
+            model_nn=self.nn,
+            clip_t=clip_t,
+            infer_h=infer_h,
+            infer_w=infer_w,
+            h_pad=h_pad,
+            w_pad=w_pad,
+            device=self.device,
+            release_model_cb=self._release_pytorch_model,
+            status_callback=self._trt_status_cb,
+        )
+        self._trt_runner = runner
+        self._trt_key = key
+        return runner
 
     def reset_state(self):
         self._blender.reset()

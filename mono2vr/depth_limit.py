@@ -54,7 +54,7 @@ def predict_depth_clip(model, frames: list, normalize) -> list:
     """
     import torch
 
-    if model.nn is None:
+    if model.nn is None and getattr(model, "_trt_runner", None) is None:
         raise RuntimeError("Depth Pro 2 is not loaded yet.")
     source_h = int(frames[0].shape[-2])
     source_w = int(frames[0].shape[-1])
@@ -76,23 +76,27 @@ def predict_depth_clip(model, frames: list, normalize) -> list:
             )
             model._logged_caps.add(key)
     batch = torch.stack([normalize(frame.to(model.device)) for frame in prepared])
-    if model._locked_focal is None:
-        result = model.nn.infer(batch)
-        focal = result.get("focallength_px")
-        if focal is None:
-            from mono2vr.disparity import focal_px_from_fov
+    inverse = _predict_inverse_trt_or_none(model, batch, source_w, infer_h, infer_w)
+    if inverse is None:
+        if model.nn is None and hasattr(model, "_ensure_pytorch_model"):
+            model._ensure_pytorch_model()
+        if model._locked_focal is None:
+            result = model.nn.infer(batch)
+            focal = result.get("focallength_px")
+            if focal is None:
+                from mono2vr.disparity import focal_px_from_fov
 
-            estimated = float(focal_px_from_fov(infer_w, model._fov_deg))
+                estimated = float(focal_px_from_fov(infer_w, model._fov_deg))
+            else:
+                estimated = float(focal.detach().float().cpu())
+            # The estimate belongs to the image the network saw. Baseline math
+            # uses the full frame width, so the stored focal is scaled to match.
+            model._locked_focal = full_focal_px(estimated, source_w, infer_w)
+            if model._settings is not None and model._user_focal is None:
+                model._settings.focal_px = model._locked_focal
         else:
-            estimated = float(focal.detach().float().cpu())
-        # The estimate belongs to the image the network saw. Baseline math
-        # uses the full frame width, so the stored focal is scaled to match.
-        model._locked_focal = full_focal_px(estimated, source_w, infer_w)
-        if model._settings is not None and model._user_focal is None:
-            model._settings.focal_px = model._locked_focal
-    else:
-        result = model.nn.infer(batch, f_px=inference_focal_px(model._locked_focal, source_w, infer_w))
-    inverse = result["inverse_depth"].clamp_min(1e-8)
+            result = model.nn.infer(batch, f_px=inference_focal_px(model._locked_focal, source_w, infer_w))
+        inverse = result["inverse_depth"].clamp_min(1e-8)
     if capped is not None:
         inverse = _upsample_maps(inverse, source_h, source_w)
     return [inverse[index] for index in range(inverse.shape[0])]
@@ -138,3 +142,53 @@ def _upsample_maps(maps, height: int, width: int):
 
     scaled = F.interpolate(maps.float().unsqueeze(1), size=(height, width), mode="bilinear", align_corners=False)
     return scaled[:, 0]
+
+
+def _predict_inverse_trt_or_none(model, batch, source_w: int, infer_h: int, infer_w: int):
+    """Run Depth Pro 2 through TensorRT when enabled, or return None for PyTorch."""
+    trt_mode = getattr(model, "_tensorrt", "off")
+    if trt_mode == "off" or getattr(model, "_trt_failed", False):
+        return None
+    if not hasattr(model, "get_trt_runner"):
+        return None
+
+    from mono2vr.trt import resolve_tensorrt_mode
+
+    if not resolve_tensorrt_mode(trt_mode, device=model.device):
+        return None
+
+    import torch.nn.functional as F
+    from depth_pro_2.model import INPUT_MULTIPLE
+
+    try:
+        if model._locked_focal is None:
+            estimated = model.estimate_focal_px(batch) if hasattr(model, "estimate_focal_px") else None
+            if estimated is None:
+                from mono2vr.disparity import focal_px_from_fov
+
+                estimated = float(focal_px_from_fov(infer_w, model._fov_deg))
+            model._locked_focal = full_focal_px(estimated, source_w, infer_w)
+            if model._settings is not None and model._user_focal is None:
+                model._settings.focal_px = model._locked_focal
+
+        pad_h = -infer_h % INPUT_MULTIPLE
+        pad_w = -infer_w % INPUT_MULTIPLE
+        h_pad = infer_h + pad_h
+        w_pad = infer_w + pad_w
+        x_pad = F.pad(batch, (0, pad_w, 0, pad_h), mode="replicate") if (pad_h or pad_w) else batch
+        clip_t = int(getattr(getattr(model, "_blender", None), "window", batch.shape[0]))
+        runner = model.get_trt_runner(
+            clip_t=clip_t,
+            infer_h=infer_h,
+            infer_w=infer_w,
+            h_pad=h_pad,
+            w_pad=w_pad,
+        )
+        raw = runner.infer_padded(x_pad)
+        return raw[:, 0, :infer_h, :infer_w].clamp_min(1e-8)
+    except Exception as exc:
+        if trt_mode == "on":
+            raise
+        logger.warning("TensorRT Depth Pro 2 failed (%s); falling back to PyTorch.", exc)
+        model._trt_failed = True
+        return None

@@ -24,6 +24,8 @@ from mono2vr.job import (
     DEFAULT_INPAINT_MASK_FEATHER,
     DEFAULT_METHOD,
     DEFAULT_PIX_FMT,
+    DEFAULT_TENSORRT,
+    TENSORRT_MODES,
     Job,
     parse_convergence,
 )
@@ -126,19 +128,34 @@ class Bridge:
         ident = message.get("id")
         preview = message.get("cmd") == "preview"
         started = time.monotonic()
+        render_started: float | None = None
+        render_base_done: int = 0
         try:
             job = job_from_message(message, preview=preview)
             convert = self._convert or _engine_convert
 
             def on_progress(done: int, total: int | None, stage: str) -> None:
-                elapsed = max(time.monotonic() - started, 1e-6)
-                rate = done / elapsed if done else 0.0
+                nonlocal render_started, render_base_done
+                now = time.monotonic()
+                elapsed = max(now - started, 1e-6)
+                rate = 0.0
+                if done > 0:
+                    if render_started is None:
+                        render_started = now
+                        render_base_done = 0
+                        # First tick after any compile pause: use total elapsed only if short,
+                        # otherwise wait for subsequent frames to establish true render fps.
+                        if elapsed < 15.0:
+                            rate = done / elapsed
+                    else:
+                        render_elapsed = max(now - render_started, 1e-6)
+                        rate = max(done - render_base_done, 0) / render_elapsed
                 percent = None
                 eta = None
                 if total:
                     percent = round(100.0 * done / total, 2)
                     if rate > 0:
-                        eta = (total - done) / rate
+                        eta = max(0.0, (total - done) / rate)
                 self._emit(
                     {
                         "id": ident,
@@ -146,6 +163,7 @@ class Bridge:
                         "percent": percent,
                         "fps": round(rate, 2) if rate else None,
                         "eta_s": None if eta is None else round(eta, 1),
+                        "elapsed_s": round(elapsed, 1),
                         "stage": stage,
                         "done": done,
                         "total": total,
@@ -204,6 +222,9 @@ def defaults_payload() -> dict:
         "convergence": "auto",
         "inpaint_mask_dilation": DEFAULT_INPAINT_MASK_DILATION,
         "inpaint_mask_feather": DEFAULT_INPAINT_MASK_FEATHER,
+        "tensorrt": DEFAULT_TENSORRT,
+        "tensorrt_modes": list(TENSORRT_MODES),
+        "tensorrt_available": _tensorrt_available(),
         "qualities": dict(QUALITY_BACKENDS),
         "backends": [
             {"id": item.id, "label": item.label, "metric": item.metric, "license_note": item.license_note}
@@ -278,6 +299,7 @@ def job_from_message(message: dict, preview: bool) -> Job:
         inpaint_mask_dilation=int(message.get("inpaint_mask_dilation", DEFAULT_INPAINT_MASK_DILATION)),
         inpaint_mask_feather=int(message.get("inpaint_mask_feather", DEFAULT_INPAINT_MASK_FEATHER)),
         preview_seconds=5.0 if preview else None,
+        tensorrt=str(message.get("tensorrt") or DEFAULT_TENSORRT),
     )
 
 
@@ -298,3 +320,9 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+def _tensorrt_available() -> bool:
+    from mono2vr.trt import trt_available
+
+    return trt_available()

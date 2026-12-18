@@ -55,13 +55,14 @@ def convert(job: Job, progress=None, stop_event=None) -> list[Path]:
 
 def _log_job(job: Job) -> None:
     logger.info(
-        "Backend %s, %s mode, layout %s, method %s, encoder %s, %s",
+        "Backend %s, %s mode, layout %s, method %s, encoder %s, %s, tensorrt %s",
         job.backend,
         job.baseline_mode,
         job.layout,
         job.method,
         job.codec,
         job.pix_fmt,
+        job.tensorrt,
     )
     if job.baseline_mode == "true":
         screen = "auto" if job.convergence is None else f"{job.convergence:.2f} m"
@@ -95,6 +96,8 @@ def _convert_iw3(job: Job, files: list[Path], progress, stop_event) -> list[Path
         from iw3.utils import create_parser, iw3_main, set_state_args
 
         _install_cleaner_mask(job)
+        status_cb = (lambda stage: progress(0, None, stage)) if progress is not None else None
+        _install_inpaint_trt(job, status_cb)
     except ImportError as exc:
         raise RuntimeError(
             "iw3 could not be imported. Run scripts/setup.ps1 so the nunif submodule, "
@@ -117,7 +120,7 @@ def _convert_iw3(job: Job, files: list[Path], progress, stop_event) -> list[Path
             break
         height, width, fps = _probe(video)
         settings = _settings_for(job, height, width)
-        _prepare_model(model, spec, job, settings)
+        _prepare_model(model, spec, job, settings, status_callback=status_cb)
         preview = job.preview_seconds is not None or job.preview_frame
         output = job.output_dir / make_output_name(video.name, job.layout, preview=preview)
         args = parser.parse_args([])
@@ -146,7 +149,7 @@ def _convert_iw3(job: Job, files: list[Path], progress, stop_event) -> list[Path
     return written
 
 
-def _prepare_model(model, spec, job: Job, settings: BaselineSettings) -> None:
+def _prepare_model(model, spec, job: Job, settings: BaselineSettings, status_callback=None) -> None:
     if spec.id.startswith("DP2_"):
         model.configure_baseline(
             settings,
@@ -154,6 +157,8 @@ def _prepare_model(model, spec, job: Job, settings: BaselineSettings) -> None:
             overlap=job.overlap,
             emit_positive=job.baseline_mode == "true",
             depth_max_height=job.depth_max_height,
+            tensorrt=job.tensorrt,
+            status_callback=status_callback,
         )
     if job.baseline_mode != "true":
         return
@@ -321,6 +326,16 @@ def _install_cleaner_mask(job: Job) -> None:
         configure_cleaner_mask(job.inpaint_mask_dilation, job.inpaint_mask_feather)
     else:
         configure_cleaner_mask(0, 0)
+
+
+def _install_inpaint_trt(job: Job, status_callback=None) -> None:
+    """Wire TensorRT 11.5 acceleration into light_video_inpaint_v1 when enabled."""
+    from mono2vr.trt import configure_inpaint_trt
+
+    if "inpaint" in job.method:
+        configure_inpaint_trt(job.tensorrt, status_callback=status_callback)
+    else:
+        configure_inpaint_trt("off")
 
 
 def _ensure_nunif() -> None:
