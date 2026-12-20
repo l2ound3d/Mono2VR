@@ -145,7 +145,7 @@ def _convert_iw3(job: Job, files: list[Path], progress, stop_event) -> list[Path
         suffix = ("_4K" if enlarged else "") + ("_60fps" if job.interpolate_60 else "")
         output = job.output_dir / make_output_name(video.stem + suffix + video.suffix,
                                                     job.layout, preview=preview, ext=decision.ext)
-        from mono2vr import borders, cadence
+        from mono2vr import borders, cadence, warp
 
         def phase(name):
             logger.info(name)
@@ -183,7 +183,8 @@ def _convert_iw3(job: Job, files: list[Path], progress, stop_event) -> list[Path
             args.preserve_screen_border = job.protect_borders and not forward
             logger.info("%s: %dx%d, divergence %.3f, protected borders %s",
                         video.name, width, height, args.divergence, job.protect_borders)
-            with borders.protect(job.protect_borders and forward):
+            large_warp = job.method == "forward_inpaint" and width * height >= 3840 * 2100
+            with borders.protect(job.protect_borders and forward), warp.accelerate(large_warp):
                 iw3_main(args)
             if stop_event is not None and stop_event.is_set():
                 break

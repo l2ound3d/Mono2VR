@@ -44,6 +44,8 @@ Scrub to a scene and use the frame preview to inspect depth and stereo alignment
 
 - **Upscale to 4K · Lanczos** (`--upscale-4k`) is off by default. Smaller videos fit within 3840 × 2160 (2160 × 3840 for portrait) before stereo packing. The frame retains its aspect ratio up to even-pixel rounding. Sources already at or above the size limit skip upscaling. Upscaled filenames include `_4K`. Full SBS doubles the per-eye width, so a widescreen source can produce a 7680 × 2160 file.
 - **Frame rate** defaults to the source rate. Optional 60 fps motion interpolation (`--interpolate-60`) processes each eye separately. Check fast motion in a preview before converting a long clip.
+- **TensorRT** defaults to Auto. For 4K frames padded to 3904 × 2176 internally, Auto on the RTX 5090 with TensorRT 11.5 uses full-frame PyTorch inpainting if no working full-frame engine is cached. Depth estimation still uses TensorRT. Choose On to use four overlapping tiles for inpainting at this size. Tiles use the full resolution and all 12 frames of temporal context, but individual pixels may differ. On requires a working TensorRT engine.
+- Inpainting engine builds can use up to 8 GiB of temporary TensorRT workspace. When CUDA reports free memory, the limit leaves at least 2 GiB outside the workspace budget. Other GPU allocations are separate.
 - **Borders** defaults to adaptive protection. Mono2VR also checks frame cadence after rendering and repairs problematic AVI timestamps in temporary storage.
 - Use `--preview-frame` on the command line to save the first stereo frame as a PNG.
 

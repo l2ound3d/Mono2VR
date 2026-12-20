@@ -111,6 +111,10 @@ def validate(path, stop=None):
     a = b = None
     with av.open(str(path)) as c:
         s = c.streams.video[0]
+        # Decode independent frames in parallel, retaining presentation order.
+        if s.width * s.height >= 3840 * 2160:
+            s.thread_count = 8
+            s.thread_type = "AUTO"
         rate = float(s.average_rate or s.guessed_rate)
         for f in c.decode(s):
             if stop and stop.is_set():

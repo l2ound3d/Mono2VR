@@ -236,7 +236,7 @@ def _workspace_limit_bytes(default_gib: int = 10) -> int:
 
         free_b, _total_b = torch.cuda.mem_get_info()
         # Leave at least 2 GiB headroom so the builder does not OOM on smaller cards.
-        headroom = max(2 << 30, int(free_b) - (2 << 30))
+        headroom = max(0, int(free_b) - (2 << 30))
         return min(default_gib << 30, headroom)
     except Exception:
         return min(default_gib, 4) << 30
@@ -642,7 +642,8 @@ def build_or_load_inpaint_runner(
         gc.collect()
         torch.cuda.empty_cache()
 
-        t_build = _build_engine_from_onnx(onnx_path, engine_path, workspace_gib=4)
+        with torch.cuda.device(dev):
+            t_build = _build_engine_from_onnx(onnx_path, engine_path, workspace_gib=8)
         size_mb = engine_path.stat().st_size / (1024 * 1024)
         logger.info(
             "Built TensorRT infill engine %s (%.1f MB) in %.1fs.",
@@ -677,6 +678,26 @@ def configure_inpaint_trt(mode: str, status_callback: StatusCallback | None = No
         _install_inpaint_trt_hook()
 
 
+# UHD frames are padded to multiples of 64. Each tile includes context
+# on the internal edges; retain only the center-facing half of each overlap.
+_UHD_INPAINT = (2176, 3904)
+_TILE = (1216, 2112)
+
+
+def _infer_quadrants(runner, image, mask):
+    import torch
+
+    h, w = image.shape[-2:]
+    th, tw = runner.h_pad, runner.w_pad
+    result = torch.empty_like(image)
+    for y, y0, y1 in ((0, 0, h // 2), (h - th, h // 2, h)):
+        for x, x0, x1 in ((0, 0, w // 2), (w - tw, w // 2, w)):
+            region = (..., slice(y, y + th), slice(x, x + tw))
+            tile = runner.infer(image[region], mask[region])
+            result[..., y0:y1, x0:x1] = tile[..., y0-y:y1-y, x0-x:x1-x]
+    return result
+
+
 def _install_inpaint_trt_hook() -> None:
     global _INPAINT_HOOK_INSTALLED
     if _INPAINT_HOOK_INSTALLED:
@@ -698,13 +719,27 @@ def _install_inpaint_trt_hook() -> None:
 
         h_pad, w_pad = int(x.shape[2]), int(x.shape[3])
         batch_size = int(SEQ_LEN)
-        key = (_device_index(x.device), batch_size, h_pad, w_pad)
+        device_id = _device_index(x.device)
+        uhd = (h_pad, w_pad) == _UHD_INPAINT
+        tiled = uhd and mode == "on"
+        if tiled:
+            h_pad, w_pad = _TILE
+        key = (device_id, batch_size, h_pad, w_pad)
         if key in _INPAINT_FAILED_KEYS and mode == "auto":
             return original_forward(self, x, mask, micro_batch_size=micro_batch_size)
 
         try:
             runner = _INPAINT_RUNNERS.get(key)
             if runner is None:
+                # TRT 11.5 on the 5090 failed to build this shape even with
+                # 12 GiB of workspace. Auto retains the full-frame reference.
+                if uhd and mode == "auto" and (trt_version() or "").startswith("11.5.") and gpu_tag(device_id) == "sm120_rtx_5090":
+                    cached = engine_cache_path("light_video_inpaint_v1", _INPAINT_PRECISION_TAG,
+                                               batch_size, h_pad, w_pad, gpu=gpu_tag(device_id))
+                    if not cached.is_file():
+                        _INPAINT_FAILED_KEYS.add(key)
+                        logger.info("Using full-frame PyTorch inpainting for UHD. TensorRT On enables tiles.")
+                        return original_forward(self, x, mask, micro_batch_size=micro_batch_size)
                 runner = build_or_load_inpaint_runner(
                     model_nn=self,
                     batch_size=batch_size,
@@ -714,7 +749,7 @@ def _install_inpaint_trt_hook() -> None:
                     status_callback=_INPAINT_STATUS_CB,
                 )
                 _INPAINT_RUNNERS[key] = runner
-            out = runner.infer(x, mask)
+            out = _infer_quadrants(runner, x, mask) if tiled else runner.infer(x, mask)
             return out.to(dtype=x.dtype) if out.dtype != x.dtype else out
         except Exception as exc:
             if mode == "on":
