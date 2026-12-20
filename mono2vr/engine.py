@@ -9,7 +9,7 @@ from pathlib import Path
 
 from mono2vr.backends import get_backend
 from mono2vr.disparity import BaselineSettings, divergence_for_frame, focal_px_from_fov
-from mono2vr.job import Job, expand_inputs, resolve_job
+from mono2vr.job import Job, expand_inputs, resolve_job, upscale_size
 from mono2vr.mock_render import convert_mock
 from mono2vr.naming import make_output_name
 from mono2vr.paths import apply_local_env, local_root, project_root, work_dir
@@ -122,7 +122,13 @@ def _convert_iw3(job: Job, files: list[Path], progress, stop_event) -> list[Path
             logger.info("Stopped.")
             break
         height, width, fps = _probe(video)
+        native = (width, height)
+        if job.upscale_4k:
+            width, height = upscale_size(width, height)
+        enlarged = (width, height) != native
         settings = _settings_for(job, height, width)
+        if enlarged and job.focal_px is not None:
+            settings.focal_px *= width / native[0]
         _prepare_model(model, spec, job, settings, status_callback=status_cb)
         from mono2vr.audio import choose_container, probe_tracks
 
@@ -136,35 +142,68 @@ def _convert_iw3(job: Job, files: list[Path], progress, stop_event) -> list[Path
         if decision.reason:
             logger.info("%s", decision.reason)
         preview = job.preview_seconds is not None or job.preview_frame
-        output = job.output_dir / make_output_name(video.name, job.layout, preview=preview, ext=decision.ext)
-        # iw3 writes MP4; when targeting MKV, render stereo video to work_dir then mux into final .mkv.
-        render_target = (
-            work_dir() / f"{output.parent.name}-{output.stem}.video.mp4"
-            if decision.ext != ".mp4"
-            else output
-        )
-        render_target.parent.mkdir(parents=True, exist_ok=True)
-        args = parser.parse_args([])
-        _fill_args(args, job, settings, video, render_target, fps)
-        set_state_args(args, stop_event=stop_event, tqdm_fn=make_tqdm(progress), depth_model=model)
-        logger.info(
-            "%s: %dx%d, divergence %.3f, focal %s",
-            video.name,
-            width,
-            height,
-            args.divergence,
-            "estimated by Depth Pro 2" if settings.focal_px is None else f"{settings.focal_px:.1f} px",
-        )
-        iw3_main(args)
-        if stop_event is not None and stop_event.is_set() and not render_target.is_file():
-            break
-        if not render_target.is_file():
-            raise RuntimeError(f"iw3 did not write {render_target}")
-        try:
-            _remux_audio(render_target, output, video, job, tracks=tracks, decision=decision)
-        finally:
-            if render_target != output and render_target.exists():
-                render_target.unlink()
+        suffix = ("_4K" if enlarged else "") + ("_60fps" if job.interpolate_60 else "")
+        output = job.output_dir / make_output_name(video.stem + suffix + video.suffix,
+                                                    job.layout, preview=preview, ext=decision.ext)
+        from mono2vr import borders, cadence
+
+        def phase(name):
+            logger.info(name)
+            if progress:
+                progress(0, None, name)
+
+        with cadence.scratch(work_dir()) as folder:
+            source = video
+            if cadence.needs_unpack(video):
+                phase("Repairing AVI timestamps")
+                source = cadence.repair_avi(video, folder, stop_event)
+                if source is None:
+                    break
+            # An AVI seek starts at a keyframe, and packet cutoffs can drop buffered B frames.
+            # Feed iw3 a complete, lossless short clip so its decoder drains at EOF.
+            exact_clip = source.suffix.lower() == ".avi" and job.preview_seconds is not None
+            if exact_clip:
+                phase("Preparing frame-accurate AVI sample")
+                start = _parse_timestamp(job.start_time or "0")
+                clip = folder / "sample.mkv"
+                if not cadence.run_ffmpeg(["-ss", str(start), "-i", str(source), "-map", "0:v:0",
+                                           "-t", str(job.preview_seconds), "-c:v", "ffv1", str(clip)], folder, stop_event):
+                    break
+                source = clip
+            render_target = folder / "stereo.mp4"
+            args = parser.parse_args([])
+            _fill_args(args, job, settings, source, render_target, fps)
+            if enlarged:
+                args.vf = f"scale={width}:{height}:flags=lanczos"
+                phase(f"Lanczos upscale to {width} Ã— {height}")
+            if exact_clip:
+                args.start_time = args.end_time = None
+            set_state_args(args, stop_event=stop_event, tqdm_fn=make_tqdm(progress), depth_model=model)
+            forward = job.method in {"forward", "forward_fill", "forward_inpaint"}
+            args.preserve_screen_border = job.protect_borders and not forward
+            logger.info("%s: %dx%d, divergence %.3f, protected borders %s",
+                        video.name, width, height, args.divergence, job.protect_borders)
+            with borders.protect(job.protect_borders and forward):
+                iw3_main(args)
+            if stop_event is not None and stop_event.is_set():
+                break
+            if not render_target.is_file():
+                raise RuntimeError(f"iw3 did not write {render_target}")
+            if job.interpolate_60 and not job.preview_frame:
+                phase("Interpolating stereo to 60 fps")
+                render_target = cadence.interpolate(render_target, folder, job, stop_event)
+                if render_target is None:
+                    break
+            _remux_audio(render_target, output, video, job, tracks=tracks, decision=decision,
+                         exact_start=start if exact_clip else None)
+            phase("Checking frame cadence")
+            report = cadence.validate(output, stop_event)
+            if report is None:
+                break
+            if report["irregular"] or report["possible_repeats"] >= max(3, report["frames"] * .01):
+                phase(f'Cadence warning Â· {report["irregular"]} timing gaps Â· {report["possible_repeats"]} possible repeats')
+            else:
+                phase(f'Cadence checked Â· {report["frames"]} frames Â· {report["fps"]:g} fps')
         if not output.is_file():
             raise RuntimeError(f"Muxing did not write {output}")
         if preview:
@@ -280,7 +319,6 @@ def _preview_end(job: Job, fps: float) -> float | None:
         return start + float(job.preview_seconds)
     if job.preview_frame:
         # A still needs enough frames for one Depth Pro 2 clip, then the flush.
-        # Timestamps are whole seconds, so this is at least one second.
         return start + max(1.0, job.window / max(fps, 1.0))
     return None
 
@@ -293,6 +331,7 @@ def _remux_audio(
     *,
     tracks=None,
     decision=None,
+    exact_start=None,
 ) -> None:
     from mono2vr.audio import aligned_audio_span, encoded_origin_seconds, remux_with_source_audio, video_duration_seconds
 
@@ -303,7 +342,8 @@ def _remux_audio(
     if partial:
         duration = video_duration_seconds(video_path)
         if duration > 0:
-            origin = encoded_origin_seconds(source, _parse_timestamp(job.start_time) if job.start_time else None)
+            origin = exact_start if exact_start is not None else encoded_origin_seconds(
+                source, _parse_timestamp(job.start_time) if job.start_time else None)
             audio_start, audio_end = aligned_audio_span(origin, duration)
             logger.info("Audio/subtitles %.2f s to %.2f s of the source, matching the frames written.", audio_start, audio_end)
         else:
@@ -410,12 +450,8 @@ def _register_mime() -> None:
 
 
 def _timestamp(seconds: float) -> str:
-    total = max(0, int(round(seconds)))
-    hours, rem = divmod(total, 3600)
-    minutes, secs = divmod(rem, 60)
-    if hours:
-        return f"{hours:d}:{minutes:02d}:{secs:02d}"
-    return f"{minutes:02d}:{secs:02d}"
+    # iw3 accepts fractional seconds. Preserve the same precision as the preview start.
+    return f"{max(0.0, seconds):.3f}"
 
 
 def _parse_timestamp(text: str) -> float:

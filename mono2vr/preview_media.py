@@ -51,24 +51,23 @@ def read_frame(path: Path, seconds: float):
 
     with av.open(str(path)) as container:
         stream = container.streams.video[0]
-        if seconds > 0.05:
-            container.seek(int(float(seconds) * av.time_base), backward=True, any_frame=False)
-        frame = next(container.decode(stream), None)
-        if frame is None:
-            raise RuntimeError(f"No video frames in {path}")
         target = max(0.0, float(seconds))
-        best = frame
-        for _ in range(24):
-            stamp = 0.0
-            if frame.pts is not None and stream.time_base is not None:
-                stamp = float(frame.pts * stream.time_base)
+        origin = float((stream.start_time or 0) * stream.time_base) if stream.time_base else 0.0
+        if target > 0.05:
+            container.seek(int((target + origin) * av.time_base), backward=True, any_frame=False)
+        best = None
+        for frame in container.decode(stream):
+            if frame.pts is None or stream.time_base is None:
+                best = frame
+                break
+            stamp = float(frame.pts * stream.time_base) - origin
+            if stamp > target + 1e-6 and best is not None:
+                break
             best = frame
-            if stamp + 0.02 >= target:
+            if stamp >= target - 1e-6:
                 break
-            nxt = next(container.decode(stream), None)
-            if nxt is None:
-                break
-            frame = nxt
+        if best is None:
+            raise RuntimeError(f"No video frames in {path}")
         return Image.fromarray(best.to_ndarray(format="rgb24"))
 
 

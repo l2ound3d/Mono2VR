@@ -13,3 +13,4 @@ build/
 checkpoints/
 .venv/
 *.mux.mp4
+/output/

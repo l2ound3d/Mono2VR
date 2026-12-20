@@ -58,6 +58,9 @@ class Job:
     window: int = 16
     overlap: int = 4
     depth_max_height: int | None = DEFAULT_DEPTH_MAX_HEIGHT
+    protect_borders: bool = True
+    upscale_4k: bool = False
+    interpolate_60: bool = False
     scene_detect: bool = True
     ema: bool | None = None
     codec: str = DEFAULT_CODEC
@@ -180,3 +183,13 @@ def expand_inputs(inputs: tuple[Path, ...]) -> list[Path]:
         else:
             raise FileNotFoundError(path)
     return files
+
+
+def upscale_size(width: int, height: int) -> tuple[int, int]:
+    """Fit within UHD in source orientation, without cropping or downscaling."""
+    limit_w, limit_h = (3840, 2160) if width >= height else (2160, 3840)
+    if width >= limit_w or height >= limit_h:
+        return width, height
+    factor = min(limit_w / width, limit_h / height)
+    return (max(2, int(width * factor / 2 + 0.5) * 2),
+            max(2, int(height * factor / 2 + 0.5) * 2))

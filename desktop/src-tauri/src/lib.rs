@@ -13,7 +13,7 @@ use std::thread;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Manager, State, Window, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, Window, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 
 struct BridgeClient {
@@ -29,6 +29,11 @@ struct Shared {
 }
 
 pub fn run() {
+    #[cfg(windows)]
+    if let Some(root) = std::env::current_exe().ok().and_then(|exe| locate::project_root_from(&exe)) {
+        // Set before WebView2 starts, including when launched directly from Explorer.
+        std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", root.join(".local/webview2"));
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Shared {
@@ -102,6 +107,7 @@ fn spawn_bridge() -> Result<BridgeClient, String> {
         .arg("mono2vr.bridge")
         .current_dir(&project)
         .env("PYTHONUNBUFFERED", "1")
+        .env("PYTHONIOENCODING", "utf-8")
         .env("PYTHONPATH", &project)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -170,16 +176,29 @@ fn read_stdout(stdout: impl std::io::Read, pending: Arc<Mutex<HashMap<u64, Sende
 static PROGRESS: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
 
 #[tauri::command]
-fn bridge_call(app: AppHandle, state: State<Shared>, request: Value) -> Result<Value, String> {
-    let _ = PROGRESS.set(app);
-    let receiver = {
-        let guard = state.client.lock().map_err(|err| err.to_string())?;
-        let client = guard.as_ref().ok_or_else(|| startup_error(&state))?;
-        client.begin(request)?
-    };
-    receiver
-        .recv_timeout(Duration::from_secs(60 * 60 * 12))
-        .map_err(|_| "The converter stopped responding.".to_string())
+async fn bridge_call(app: AppHandle, request: Value) -> Result<Value, String> {
+    let _ = PROGRESS.set(app.clone());
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Shared>();
+        let timeout = match request["cmd"].as_str() {
+            Some("scan" | "probe" | "defaults") => Duration::from_secs(60),
+            _ => Duration::from_secs(60 * 60 * 12),
+        };
+        let (id, receiver, pending) = {
+            let guard = state.client.lock().map_err(|err| err.to_string())?;
+            let client = guard.as_ref().ok_or_else(|| startup_error(&state))?;
+            let (id, receiver) = client.begin(request)?;
+            (id, receiver, Arc::clone(&client.pending))
+        };
+        receiver.recv_timeout(timeout).map_err(|_| {
+            if let Ok(mut requests) = pending.lock() {
+                requests.remove(&id);
+            }
+            "The converter stopped responding. Restart Mono2VR and try again.".to_string()
+        })
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }
 
 fn startup_error(state: &Shared) -> String {
@@ -192,7 +211,7 @@ fn startup_error(state: &Shared) -> String {
 }
 
 impl BridgeClient {
-    fn begin(&self, mut request: Value) -> Result<mpsc::Receiver<Value>, String> {
+    fn begin(&self, mut request: Value) -> Result<(u64, mpsc::Receiver<Value>), String> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let Some(object) = request.as_object_mut() else {
             return Err("Expected a JSON object.".to_string());
@@ -210,7 +229,7 @@ impl BridgeClient {
             self.pending.lock().ok().map(|mut pending| pending.remove(&id));
             return Err(err);
         }
-        Ok(receiver)
+        Ok((id, receiver))
     }
 }
 

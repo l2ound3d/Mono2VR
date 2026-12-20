@@ -53,7 +53,7 @@ const state = {
   containers: ["auto", "mp4", "mkv"],
   tracksMode: "all",
   tracksModes: ["all", "all_no_subs", "default", "none"],
-  view: "sbs",
+  view: "original",
   gpuName: null,
   backends: [
     { id: "VDA_S", label: "Video Depth Anything S (relative)", metric: false, license_note: "" },
@@ -104,17 +104,25 @@ function outputSize(item) {
   if (!item || !item.width || !item.height) return "";
   let width = item.width;
   let height = item.height;
+  if ($("upscale").checked) {
+    const [maxW, maxH] = width >= height ? [3840, 2160] : [2160, 3840];
+    const scale = Math.min(maxW / width, maxH / height);
+    if (scale > 1) {
+      width = Math.max(2, Math.round(width * scale / 2) * 2);
+      height = Math.max(2, Math.round(height * scale / 2) * 2);
+    }
+  }
   if (state.layout === "full_sbs") width *= 2;
   if (state.layout === "full_tb") height *= 2;
-  return width + " × " + height + " output";
+  return width + " × " + height;
 }
 
 function boostText() {
   const number = Number(state.strength);
   let text = number.toFixed(2).replace(/0+$/, "").replace(/\.$/, "");
   if (!text.includes(".")) text += ".0";
-  const note = state.metricIds.has(state.backend) ? "65 mm true IPD" : "divergence";
-  return text + "×<small>" + note + "</small>";
+  const metric = state.metricIds.has(state.backend);
+  return metric ? text + "×<small>" + +(65 * number).toFixed(1) + " mm</small>" : text + "%";
 }
 
 function summaryText() {
@@ -171,6 +179,7 @@ function detail(item) {
     if (item.eta != null) extras.push(clock(item.eta) + " left");
     return [target.trim(), ...extras].join(" · ");
   }
+  if (item.cadence && item.status !== "error") return item.cadence;
   const base = item.tracksSummary ? target.trim() + " · " + item.tracksSummary : target.trim();
   if (item.status === "done") return base;
   if (item.status === "error") return item.error || "Something went wrong";
@@ -204,12 +213,24 @@ function renderControls() {
   $("drop").classList.toggle("hidden", !empty);
   $("stage").classList.toggle("hidden", empty);
   $("queue").classList.toggle("hidden", empty);
+  document.querySelectorAll("aside select, aside input, #quality button, #change-output").forEach((field) => field.disabled = state.running);
+  if (empty) $("preview-label").textContent = "Preview 5s";
   $("preview").disabled = !hasSelection || state.running;
   $("preview").className = "btn " + ($("preview").disabled ? "dim-s" : "secondary");
   const convert = $("convert");
   convert.disabled = state.running ? false : queued === 0;
   convert.className = "btn " + (convert.disabled ? "dim-p" : "primary");
   $("convert-label").textContent = state.running ? "Cancel" : queued ? "Convert Queue (" + queued + ")" : "Convert to VR";
+  const metric = state.metricIds.has(state.backend);
+  $("boost-label").textContent = metric ? "Depth boost" : "Divergence";
+  $("boost").setAttribute("aria-label", $("boost-label").textContent);
+  $("boost").value = state.strength;
+  document.querySelectorAll(".ticks span").forEach((tick) => {
+    tick.textContent = tick.textContent.slice(0, -1) + (metric ? "×" : "%");
+  });
+  $("model").textContent = $("backend").selectedOptions[0]?.textContent.split(" (")[0] + (metric ? " · Metric depth" : " · Relative depth");
+  $("adv-toggle").setAttribute("aria-expanded", String(state.advanced));
+  $("size-row").classList.toggle("hidden", empty);
   $("boost-val").innerHTML = boostText();
   const percent = ((state.strength - 0.25) / (3 - 0.25)) * 100;
   $("boost").style.setProperty("--p", percent + "%");
@@ -226,6 +247,7 @@ function renderControls() {
     button.classList.toggle("on", state.qualities[button.dataset.q] === state.backend);
   });
   document.querySelectorAll("#switcher button").forEach((button) => {
+    button.disabled = state.running && (button.dataset.view === "depth" || (!rendered(selected()) && button.dataset.view !== "original"));
     button.classList.toggle("on", button.dataset.view === state.view);
   });
   $("advanced").classList.toggle("open", state.advanced);
@@ -237,9 +259,11 @@ function renderControls() {
     const rest = [resolutionLabel(item.width, item.height), item.fps ? formatFps(item.fps) : "", item.duration ? clock(item.duration) : ""]
       .filter(Boolean)
       .join(" · ");
-    $("meta-rest").textContent = rest ? "· " + rest : "";
+    $("meta-rest").textContent = rest;
     $("chip").textContent = outputSize(item);
   }
+  $("gpu").setAttribute("aria-label", $("gpu-text").textContent);
+  $("clear-done").classList.toggle("hidden", !state.items.some((i) => i.status === "done"));
   $("queue-summary").textContent = empty ? "" : headline();
 }
 
@@ -248,13 +272,44 @@ function formatFps(fps) {
   return text + " fps";
 }
 
+// Progress is frequent. Keep the thumbnail, buttons and keyboard focus intact.
+function updateProgress(item) {
+  const row = $("rows").querySelector(`[data-id="${item.id}"]`);
+  const bar = row?.querySelector(".bar");
+  if (!bar) return;
+  const progress = item.progress == null ? null : Math.max(0, Math.min(100, item.progress));
+  bar.classList.toggle("indeterminate", progress == null);
+  bar.firstElementChild.style.width = progress == null ? "" : progress + "%";
+  row.querySelector(".pct").textContent = progress == null ? "" : Math.round(progress) + "%";
+  const compiling = item.stage && /compil/i.test(item.stage) && (!item.done || progress == null);
+  row.querySelector(".st").textContent = compiling ? "Compiling TRT" : item.status === "converting" ? "Converting" : "Previewing";
+  if (/^(Repairing|Checking|Interpolating|Preparing|Cadence)/.test(item.stage || "")) {
+    row.querySelector(".m").textContent = item.stage;
+    row.title = item.stage;
+    return;
+  }
+  const stats = [
+    item.rate ? Number(item.rate).toFixed(1) + " fps" : "",
+    item.elapsed != null ? clock(item.elapsed) + " elapsed" : "",
+    item.eta != null ? clock(item.eta) + " left" : "",
+  ].filter(Boolean);
+  row.querySelector(".m").textContent = compiling ? detail(item) : stats.join(" · ") || detail(item);
+  row.title = item.name + " · " + detail(item);
+}
+
 function renderQueue() {
   const rows = $("rows");
-  const scroll = rows.scrollTop;
+  const scroll = rows.scrollLeft;
   rows.innerHTML = "";
   for (const item of state.items) {
     const row = document.createElement("div");
     row.className = "item" + (item.id === state.selected ? " sel" : "");
+    row.dataset.id = String(item.id);
+    row.title = item.name + " · " + detail(item);
+    row.tabIndex = 0;
+    row.addEventListener("keydown", (e) => {
+      if (e.target === row && e.key === "Enter") selectItem(item.id);
+    });
     row.addEventListener("click", () => selectItem(item.id));
     const thumb = document.createElement("div");
     thumb.className = "thumb" + (item.status === "queued" ? " dim" : "");
@@ -278,12 +333,6 @@ function renderQueue() {
     nameText.className = "name";
     nameText.textContent = item.name;
     name.appendChild(nameText);
-    if (item.id === state.selected) {
-      const badge = document.createElement("span");
-      badge.className = "pv";
-      badge.innerHTML = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>Previewing';
-      name.appendChild(badge);
-    }
     const meta = document.createElement("div");
     meta.className = "m";
     meta.textContent = detail(item);
@@ -334,7 +383,7 @@ function renderQueue() {
     row.appendChild(status);
     rows.appendChild(row);
   }
-  rows.scrollTop = scroll;
+  rows.scrollLeft = scroll;
 }
 
 function statusNode(item) {
@@ -347,7 +396,7 @@ function statusNode(item) {
     label.className = "st blue";
     label.textContent = item.stage && /compil/i.test(item.stage) && (!item.done || item.progress == null)
       ? "Compiling TRT"
-      : "Converting";
+      : item.status === "converting" ? "Converting" : "Previewing";
   } else if (item.status === "done") {
     const check = document.createElement("div");
     check.className = "gcheck";
@@ -379,6 +428,7 @@ function render() {
 }
 
 function selectItem(id) {
+  if (id !== state.selected) state.view = "original";
   state.selected = id;
   render();
   loadPlayer();
@@ -386,13 +436,29 @@ function selectItem(id) {
 
 function removeItem(id) {
   state.items = state.items.filter((item) => item.id !== id);
+  if (state.selected === id) state.view = "original";
   if (state.selected === id) state.selected = state.items[0] ? state.items[0].id : null;
   render();
   loadPlayer();
 }
 
-async function addPaths(paths) {
-  if (!paths || !paths.length) return;
+let imports = Promise.resolve();
+function addPaths(paths) {
+  if (!Array.isArray(paths) || !paths.length) return;
+  imports = imports.then(async () => {
+    const status = $("import-status");
+    status.classList.remove("hidden");
+    try {
+      await importPaths(paths, status);
+    } finally {
+      status.classList.add("hidden");
+    }
+  }).catch((err) => toast(err.message));
+  return imports;
+}
+
+async function importPaths(paths, status) {
+  status.textContent = "Looking for videos…";
   let scanned;
   try {
     scanned = await bridge({ cmd: "scan", paths });
@@ -400,8 +466,13 @@ async function addPaths(paths) {
     toast(err.message);
     return;
   }
-  for (const file of scanned.files || []) {
-    if (state.items.some((item) => item.path === file)) continue;
+  const files = (scanned.files || []).filter((file) => !state.items.some((item) => item.path === file));
+  if (!files.length) {
+    toast(scanned.files?.length ? "Already in the queue." : "No supported videos found.");
+    return;
+  }
+  for (const [index, file] of files.entries()) {
+    status.textContent = "Reading video " + (index + 1) + " of " + files.length + "…";
     let info;
     try {
       info = await bridge({ cmd: "probe", path: file });
@@ -462,6 +533,9 @@ function jobPayload(item, cmd) {
     convergence: state.convergence || "auto",
     inpaint_mask_dilation: Number(state.dilation) || 0,
     inpaint_mask_feather: Number(state.feather) || 0,
+    protect_borders: $("borders").value !== "off",
+    upscale_4k: $("upscale").checked,
+    interpolate_60: $("motion").value === "60",
     tensorrt: state.tensorrt,
     container: state.container,
     passthrough_tracks: state.tracksMode === "all_no_subs" ? "all" : state.tracksMode,
@@ -486,7 +560,7 @@ function startElapsedTicker(item) {
   elapsedTimer = setInterval(() => {
     if (!activeItem) return;
     activeItem.elapsed = (Date.now() - activeStartedMs) / 1000;
-    renderQueue();
+    updateProgress(activeItem);
   }, 1000);
 }
 
@@ -498,6 +572,10 @@ function stopElapsedTicker() {
 async function runPreview() {
   const item = selected();
   if (!item || state.running) return;
+  if (draftMode(selected())) {
+    state.view = "original";
+    loadPlayer();
+  }
   state.running = true;
   item.busy = true;
   item.progress = null;
@@ -510,10 +588,17 @@ async function runPreview() {
   startElapsedTicker(item);
   render();
   try {
-    const result = await bridge(jobPayload(item, "preview"));
+    const start = previewStart(item);
+    const result = await bridge({ ...jobPayload(item, "preview"), start_time: start });
+    item.previewStart = start;
+    item.previewLayout = state.layout;
     item.preview = result.output_path;
-    state.view = "sbs";
-    await loadPlayer();
+    item.draftOnly = false;
+    item.useSample = true;
+    if (item === selected()) {
+      state.view = "sbs";
+      await loadPlayer(true);
+    }
   } catch (err) {
     if (!err.canceled) {
       item.status = "error";
@@ -540,6 +625,10 @@ async function runQueue() {
   }
   const pending = state.items.some((item) => item.status === "queued");
   if (!pending) return;
+  if (draftMode(selected())) {
+    state.view = "original";
+    loadPlayer();
+  }
   state.running = true;
   render();
   for (const item of state.items) {
@@ -559,7 +648,10 @@ async function runQueue() {
     try {
       const result = await bridge(jobPayload(item, "convert"));
       item.status = "done";
+      item.draftOnly = false;
       item.output = result.output_path;
+      item.outputLayout = state.layout;
+      item.useSample = false;
       item.progress = 100;
       if (item.id === state.selected) {
         state.view = "sbs";
@@ -587,47 +679,138 @@ async function runQueue() {
   render();
 }
 
-async function loadPlayer() {
+let frameGeneration = 0;
+let frameTimer;
+let frameBusy = false;
+let pendingFrame = null;
+let playerGeneration = 0;
+
+function rendered(item) {
+  if (item?.draftOnly) return null;
+  return item?.useSample ? item.preview : item?.output || item?.preview;
+}
+
+function sourceTime(item) {
+  const video = $("player");
+  const offset = item.preview && video.dataset.path === item.preview ? item.previewStart || 0 : 0;
+  return offset + (video.currentTime || 0);
+}
+
+function previewStart(item) {
+  const time = sourceTime(item);
+  if (!item.duration || time < item.duration) return time;
+  return Math.max(0, item.duration - 1 / (item.fps || 30));
+}
+
+function draftMode(item) {
+  return item && (state.view === "depth" || (state.view !== "original" && !rendered(item)));
+}
+
+// Keep only the latest pending input. A continuous drag must not starve the displayed frame.
+function requestDraft(dragging = false) {
+  clearTimeout(frameTimer);
+  const item = selected();
+  if (!draftMode(item) || !tauriReady() || state.running) return;
+  const video = $("player");
+  video.pause();
+  const generation = dragging ? frameGeneration : ++frameGeneration;
+  const view = state.view;
+  pendingFrame = null;
+  if ($("still").classList.contains("hidden")) {
+    $("draft").textContent = "Preparing frame…";
+    $("draft").classList.remove("hidden");
+  }
+  const run = async () => {
+    if (generation !== frameGeneration || item !== selected() || view !== state.view) return;
+    if (frameBusy) {
+      pendingFrame = run;
+      return;
+    }
+    frameBusy = true;
+    try {
+      const scale = window.devicePixelRatio || 1;
+      const result = await bridge({
+        ...jobPayload(item, "preview_frame"), tensorrt: "off", view, seconds: sourceTime(item), dragging,
+        display_width: Math.round(video.clientWidth * scale),
+        display_height: Math.round(video.clientHeight * scale),
+      });
+      if (generation !== frameGeneration) return;
+      const url = await invoke("media_url", { path: result.image_path });
+      if (generation !== frameGeneration) return;
+      $("still").src = url;
+      $("still").classList.remove("hidden");
+      $("draft").textContent = (dragging ? "Adjusting" : "Draft frame") + " · " + clock(result.seconds);
+    } catch (err) {
+      if (generation !== frameGeneration) return;
+      toast(err.message);
+      state.view = "original";
+      renderControls();
+      loadPlayer();
+    } finally {
+      frameBusy = false;
+      const next = pendingFrame;
+      pendingFrame = null;
+      if (next) next();
+    }
+  };
+  if (dragging) run();
+  else frameTimer = setTimeout(run, 95);
+}
+
+async function loadPlayer(force = false) {
+  const version = ++playerGeneration;
   const video = $("player");
   const item = selected();
+  frameGeneration++;
+  pendingFrame = null;
+  clearTimeout(frameTimer);
+  $("still").classList.add("hidden");
+  $("draft").classList.add("hidden");
   if (!item) {
+    stopAnaglyph();
     video.removeAttribute("src");
     video.dataset.path = "";
     return;
   }
-  let path = item.path;
-  if (state.view !== "original" && (item.output || item.preview)) path = item.output || item.preview;
-  if (video.dataset.path === path) {
-    updateViewChrome();
-    return;
+  // Keep the source timeline when inspecting a depth map of the original.
+  const path = state.view === "original" || (state.view === "depth" && video.dataset.path === item.path)
+    ? item.path : rendered(item) || item.path;
+  if (force || video.dataset.path !== path) {
+    try {
+      const url = tauriReady() ? await invoke("media_url", { path }) : null;
+      if (version !== playerGeneration) return;
+      const returning = video.dataset.path === item.preview || video.dataset.path === item.output;
+      const time = returning ? sourceTime(item) : 0;
+      video.dataset.path = path;
+      video.poster = item.thumbUrl || "";
+      if (url) {
+        video.src = url;
+        if (time && path === item.path) video.currentTime = time;
+      }
+    } catch (err) {
+      toast(err.message);
+      return;
+    }
   }
-  if (!tauriReady()) {
-    video.dataset.path = path;
-    updateViewChrome();
-    return;
-  }
-  let url;
-  try {
-    url = await invoke("media_url", { path });
-  } catch (err) {
-    toast(err.message);
-    return;
-  }
-  video.dataset.path = path;
-  video.src = url;
   updateViewChrome();
+  if (draftMode(item)) requestDraft();
+}
+
+function viewLayout() {
+  const item = selected();
+  return (rendered(item) === item?.preview ? item?.previewLayout : item?.outputLayout) || state.layout;
 }
 
 function updateViewChrome() {
-  const sbs = state.view === "sbs";
-  const ana = state.view === "anaglyph";
-  $("seam").classList.toggle("hidden", !sbs);
-  $("eye-l").classList.toggle("hidden", !sbs);
-  $("eye-r").classList.toggle("hidden", !sbs);
+  const draft = draftMode(selected());
+  const sbs = state.view === "sbs" && !draft && viewLayout().endsWith("sbs");
+  const ana = state.view === "anaglyph" && !draft;
+  $("play").disabled = !!draft;
+  for (const id of ["seam", "eye-l", "eye-r"]) $(id).classList.toggle("hidden", !sbs);
   $("ana").classList.toggle("hidden", !ana);
   $("player").style.visibility = ana ? "hidden" : "visible";
-  if (ana) startAnaglyph();
-  else stopAnaglyph();
+  if (ana && !anaTimer) startAnaglyph();
+  if (!ana) stopAnaglyph();
 }
 
 function startAnaglyph() {
@@ -651,19 +834,21 @@ function startAnaglyph() {
       const vh = video.videoHeight;
       ctx.fillStyle = "#0c0c0e";
       ctx.fillRect(0, 0, cw, ch);
-      if (vw > vh * 2.2) {
-        const half = vw / 2;
-        ctx.filter = "url(#redOnly)";
-        ctx.drawImage(video, 0, 0, half, vh, 0, 0, cw, ch);
-        ctx.globalCompositeOperation = "lighter";
-        ctx.filter = "url(#cyanOnly)";
-        ctx.drawImage(video, half, 0, half, vh, 0, 0, cw, ch);
-        ctx.globalCompositeOperation = "source-over";
-        ctx.filter = "none";
-      } else {
-        ctx.filter = "none";
-        ctx.drawImage(video, 0, 0, cw, ch);
-      }
+      const layout = viewLayout();
+      const horizontal = layout.endsWith("sbs");
+      const sw = horizontal ? vw / 2 : vw;
+      const sh = horizontal ? vh : vh / 2;
+      const aspect = layout.startsWith("half") ? vw / vh : sw / sh;
+      const w = Math.min(cw, ch * aspect);
+      const h = w / aspect;
+      const dest = [(cw - w) / 2, (ch - h) / 2, w, h];
+      ctx.filter = "url(#redOnly)";
+      ctx.drawImage(video, 0, 0, sw, sh, ...dest);
+      ctx.globalCompositeOperation = "lighter";
+      ctx.filter = "url(#cyanOnly)";
+      ctx.drawImage(video, vw - sw, vh - sh, sw, sh, ...dest);
+      ctx.globalCompositeOperation = "source-over";
+      ctx.filter = "none";
     }
     anaTimer = requestAnimationFrame(paint);
   };
@@ -678,8 +863,16 @@ function stopAnaglyph() {
 function syncScrub() {
   const video = $("player");
   if (!video.duration || state.dragging) return;
+  const item = selected();
+  if (item) {
+    const start = previewStart(item);
+    const length = item.duration ? Math.min(5, item.duration - start) : 5;
+    const stamp = clock(Math.floor(start)) + (start % 1 ? "." + String(Math.floor((start % 1) * 100)).padStart(2, "0") : "");
+    $("preview-label").textContent = "Preview " + Math.max(0.1, Math.round(length * 10) / 10) + "s at " + stamp;
+  }
+  $("scrub").max = Math.ceil(video.duration * (item?.fps || 30));
   const ratio = video.currentTime / video.duration;
-  $("scrub").value = String(Math.round(ratio * 1000));
+  $("scrub").value = String(Math.round(ratio * $("scrub").max));
   $("scrub").style.setProperty("--p", ratio * 100 + "%");
   $("time").textContent = clock(video.currentTime) + " / " + clock(video.duration);
 }
@@ -751,13 +944,10 @@ function wire() {
   $("win-close").addEventListener("click", () => windowCommand("close").catch(() => window.close()));
   $("win-min").addEventListener("click", () => windowCommand("minimize").catch(() => {}));
   $("win-max").addEventListener("click", () => windowCommand("toggle_maximize").catch(() => {}));
-  $("gear").addEventListener("click", () => {
-    state.advanced = !state.advanced;
-    render();
-  });
   $("adv-toggle").addEventListener("click", () => {
     state.advanced = !state.advanced;
-    render();
+    renderControls();
+    if (state.advanced) $("adv-toggle").scrollIntoView({ block: "start" });
   });
   $("add-videos").addEventListener("click", () => invoke("pick_videos").then(addPaths).catch((err) => toast(err.message)));
   $("add-folder").addEventListener("click", () =>
@@ -768,6 +958,7 @@ function wire() {
   $("add-more").addEventListener("click", () => invoke("pick_videos").then(addPaths).catch((err) => toast(err.message)));
   $("clear-done").addEventListener("click", () => {
     state.items = state.items.filter((item) => item.status !== "done");
+    if (!selected()) state.view = "original";
     if (!selected()) state.selected = state.items[0] ? state.items[0].id : null;
     render();
     loadPlayer();
@@ -785,7 +976,18 @@ function wire() {
   $("convert").addEventListener("click", runQueue);
   $("boost").addEventListener("input", () => {
     state.strength = Number($("boost").value);
-    renderControls();
+    $("boost-val").innerHTML = boostText();
+    $("boost").style.setProperty("--p", (state.strength - 0.25) / 2.75 * 100 + "%");
+    const item = selected();
+    if (!item || state.running || !tauriReady()) return;
+    if (rendered(item)) item.draftOnly = true;
+    if (state.view === "depth") return;
+    if (state.view === "original") state.view = "anaglyph";
+    if (!$("play").disabled) {
+      renderControls();
+      updateViewChrome();
+    }
+    requestDraft(true);
   });
   $("quality").addEventListener("click", (event) => {
     const button = event.target.closest("button");
@@ -798,6 +1000,7 @@ function wire() {
     const button = event.target.closest("button");
     if (!button) return;
     state.view = button.dataset.view;
+    if (state.view === "original" && selected()?.output) selected().useSample = false;
     renderControls();
     loadPlayer();
   });
@@ -847,6 +1050,10 @@ function wire() {
     state.tracksMode = $("tracks").value;
     renderControls();
   });
+  $("upscale").addEventListener("change", () => { $("chip").textContent = outputSize(selected()); });
+  $("motion").addEventListener("change", () => {
+    $("motion-note").classList.toggle("hidden", $("motion").value !== "60");
+  });
   $("play").addEventListener("click", () => {
     const video = $("player");
     if (!video.src) return;
@@ -858,19 +1065,47 @@ function wire() {
   video.addEventListener("pause", () => setPlaying(false));
   video.addEventListener("timeupdate", syncScrub);
   video.addEventListener("loadedmetadata", syncScrub);
+  video.addEventListener("seeked", () => {
+    if (!state.dragging && draftMode(selected())) requestDraft();
+  });
+  function refreshDraft() {
+    const item = selected();
+    if (!item || state.running) return;
+    if (rendered(item)) item.draftOnly = true;
+    if (draftMode(item)) {
+      updateViewChrome();
+      requestDraft();
+    }
+  }
+  document.querySelector("aside").addEventListener("change", (event) => {
+    if (["boost", "convergence", "backend", "cap", "method", "borders"].includes(event.target.id)) refreshDraft();
+  });
+  $("quality").addEventListener("click", refreshDraft);
+  window.addEventListener("resize", () => {
+    if (draftMode(selected())) requestDraft();
+  });
+  $("scrub").addEventListener("pointercancel", () => { state.dragging = false; syncScrub(); });
   $("scrub").addEventListener("pointerdown", () => {
     state.dragging = true;
   });
   $("scrub").addEventListener("input", () => {
     const videoEl = $("player");
     if (!videoEl.duration) return;
-    const ratio = Number($("scrub").value) / 1000;
+    const ratio = Number($("scrub").value) / $("scrub").max;
+    if (draftMode(selected())) {
+      frameGeneration++;
+      clearTimeout(frameTimer);
+      pendingFrame = null;
+    }
     videoEl.currentTime = ratio * videoEl.duration;
     $("scrub").style.setProperty("--p", ratio * 100 + "%");
     $("time").textContent = clock(videoEl.currentTime) + " / " + clock(videoEl.duration);
   });
+  $("scrub").addEventListener("pointerup", () => { state.dragging = false; });
   $("scrub").addEventListener("change", () => {
     state.dragging = false;
+    syncScrub();
+    if (draftMode(selected())) requestDraft();
   });
   listen("bridge-progress", (event) => {
     const data = event.payload || {};
@@ -882,13 +1117,17 @@ function wire() {
     if (data.done != null) activeItem.done = data.done;
     if (data.total !== undefined) activeItem.total = data.total;
     if (data.stage != null) activeItem.stage = data.stage;
-    render();
+    if (data.stage?.startsWith("Cadence ")) {
+      activeItem.cadence = data.stage;
+      if (data.stage.startsWith("Cadence warning")) toast(data.stage);
+    }
+    updateProgress(activeItem);
   }).catch(() => {});
   listen("files-dropped", (event) => {
     $("drop").classList.remove("hot");
     const paths = event.payload || [];
     addPaths(paths);
-  }).catch(() => {});
+  }).catch((err) => toast("Drag and drop unavailable: " + err));
   listen("drag-hover", (event) => {
     $("drop").classList.toggle("hot", Boolean(event.payload));
     document.body.classList.toggle("hot", Boolean(event.payload));

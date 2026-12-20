@@ -1,6 +1,9 @@
 """JSON-lines bridge used by the desktop app."""
 
 import json
+import os
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -56,6 +59,31 @@ def test_scan_walks_folders_and_skips_other_files(tmp_path):
     bridge.handle({"id": 4, "cmd": "scan", "paths": [str(folder), str(folder / "a.mp4")]})
     names = [Path(item).name for item in messages[-1]["files"]]
     assert names == ["a.mp4", "b.MKV", "c.avi"]
+
+
+def test_desktop_bridge_startup_and_video_probe(tmp_path):
+    import numpy as np
+
+    from mono2vr.mock_render import write_synthetic_video
+
+    video = tmp_path / "clip · 雪.mp4"
+    write_synthetic_video(video, [np.zeros((48, 64, 3), dtype=np.uint8)] * 4)
+    requests = [{"id": 1, "cmd": "defaults"}, {"id": 2, "cmd": "probe", "path": str(video)}]
+    process = subprocess.run(
+        [sys.executable, "-u", "-m", "mono2vr.bridge"],
+        cwd=project_root(),
+        env={**os.environ, "MONO2VR_LOCAL": str(tmp_path), "PYTHONIOENCODING": "cp1252"},
+        input="".join(json.dumps(request, ensure_ascii=False) + "\n" for request in requests),
+        encoding="utf-8",
+        capture_output=True,
+        timeout=30,
+        check=True,
+    )
+    defaults, probe = [json.loads(line) for line in process.stdout.splitlines()]
+    assert defaults["ok"] and probe["ok"], process.stdout
+    assert isinstance(defaults["tensorrt_available"], bool)
+    assert probe["audio_tracks"] == 1
+    assert Path(probe["thumb"]).is_file()
 
 
 def test_probe_writes_a_thumbnail(tmp_path, monkeypatch):
@@ -163,3 +191,27 @@ def test_a_second_job_is_rejected_while_one_is_running(tmp_path):
     assert busy["ok"] is False
     release.set()
     bridge._worker.join(2)
+
+
+def test_draft_views_share_depth_and_preview_uses_playhead(tmp_path, monkeypatch):
+    import numpy as np
+
+    from mono2vr.mock_render import write_synthetic_video
+
+    monkeypatch.setattr("mono2vr.frame_preview.preview_dir", lambda: tmp_path)
+    video = tmp_path / "draft.mp4"
+    write_synthetic_video(video, [np.zeros((48, 64, 3), dtype=np.uint8)] * 10)
+    bridge, messages = _bridge()
+    for index, view in enumerate(("depth", "sbs", "anaglyph")):
+        bridge.handle({
+            "id": index, "cmd": "preview_frame", "view": view, "backend": "mock",
+            "path": str(video), "seconds": 0.2, "strength": 1 + index / 10,
+        })
+        result = messages[-1]
+        assert result["ok"], result
+        assert result["cached"] == (index != 0)
+        with Image.open(result["image_path"]) as image:
+            assert image.size == (128 if view == "sbs" else 64, 48)
+    job = job_from_message({"path": str(video), "start_time": 0.2}, preview=True)
+    assert float(job.start_time) == 0.2
+    assert job.preview_seconds == 5

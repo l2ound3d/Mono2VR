@@ -81,6 +81,8 @@ class Bridge:
         self.stop = threading.Event()
         self._worker: threading.Thread | None = None
         self._lock = threading.Lock()
+        self._previewer = None
+        self._preview_lock = threading.Lock()
 
     def handle(self, message: dict) -> None:
         command = str(message.get("cmd") or "")
@@ -102,6 +104,8 @@ class Bridge:
                 payload = {"files": [str(path.resolve()) for path in files]}
             elif command == "probe":
                 payload = probe_payload(Path(str(message.get("path") or "")))
+            elif command == "preview_frame":
+                payload = self._preview_frame(message)
             else:
                 raise ValueError(f"Unknown command {command!r}.")
         except Exception as exc:
@@ -109,6 +113,18 @@ class Bridge:
             self._emit({"id": ident, "type": "result", "ok": False, "error": str(exc)})
             return
         self._emit({"id": ident, "type": "result", "ok": True, **payload})
+
+    def _preview_frame(self, message: dict) -> dict:
+        """One live stereo frame. Depth is cached, so slider moves only re-warp."""
+        from mono2vr.frame_preview import FramePreviewer
+
+        with self._lock:
+            if self._worker is not None and self._worker.is_alive():
+                raise RuntimeError("A conversion is running. The live preview is available when it finishes.")
+        with self._preview_lock:
+            if self._previewer is None:
+                self._previewer = FramePreviewer()
+            return self._previewer.preview(message)
 
     def _start_job(self, message: dict) -> None:
         ident = message.get("id")
@@ -136,6 +152,16 @@ class Bridge:
         render_base_done: int = 0
         try:
             job = job_from_message(message, preview=preview)
+            # The encoder loads its own model. Drop the draft model before allocating it.
+            with self._preview_lock:
+                if self._previewer is not None:
+                    self._previewer = None
+                    import gc
+
+                    gc.collect()
+                    torch = sys.modules.get("torch")
+                    if torch is not None and torch.cuda.is_initialized():
+                        torch.cuda.empty_cache()
             convert = self._convert or _engine_convert
 
             def on_progress(done: int, total: int | None, stage: str) -> None:
@@ -307,6 +333,9 @@ def job_from_message(message: dict, preview: bool) -> Job:
         backend=str(message.get("backend") or DEFAULT_BACKEND),
         layout=str(message.get("layout") or "full_sbs"),
         method=str(message.get("method") or DEFAULT_METHOD),
+        protect_borders=bool(message.get("protect_borders", True)),
+        upscale_4k=bool(message.get("upscale_4k", False)),
+        interpolate_60=bool(message.get("interpolate_60", False)),
         codec=str(message.get("codec") or DEFAULT_CODEC),
         pix_fmt=str(message.get("pix_fmt") or DEFAULT_PIX_FMT),
         strength=None if strength is None else float(strength),
@@ -315,11 +344,30 @@ def job_from_message(message: dict, preview: bool) -> Job:
         inpaint_mask_dilation=int(message.get("inpaint_mask_dilation", DEFAULT_INPAINT_MASK_DILATION)),
         inpaint_mask_feather=int(message.get("inpaint_mask_feather", DEFAULT_INPAINT_MASK_FEATHER)),
         preview_seconds=5.0 if preview else None,
+        start_time=_start_time_from_message(message),
         tensorrt=str(message.get("tensorrt") or DEFAULT_TENSORRT),
         container=str(message.get("container") or DEFAULT_CONTAINER),
         keep_subtitles=bool(message.get("keep_subtitles", True)),
         passthrough_tracks=str(message.get("passthrough_tracks") or DEFAULT_PASSTHROUGH_TRACKS),
     )
+
+
+def _start_time_from_message(message: dict) -> str | None:
+    """``start_time`` in seconds (or ``h:mm:ss``) for previews and partial converts."""
+    raw = message.get("start_time")
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    from mono2vr.engine import _parse_timestamp
+
+    seconds = _parse_timestamp(text)
+    if seconds < 0:
+        raise ValueError("Start time must be zero or later.")
+    if seconds <= 0:
+        return None
+    return f"{seconds:.3f}"
 
 
 def _engine_convert(job: Job, progress=None, stop_event=None):
@@ -329,6 +377,9 @@ def _engine_convert(job: Job, progress=None, stop_event=None):
 
 
 def main() -> int:
+    # Rust reads UTF-8 JSON lines even when Windows pipes default to a legacy code page.
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")
     apply_local_env()
     logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stderr)
     bridge = Bridge()
@@ -337,15 +388,10 @@ def main() -> int:
     return 0
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
-
-
 def _tensorrt_available() -> bool:
     from mono2vr.trt import trt_available
 
     return trt_available()
-
 
 
 def _safe_probe_tracks(path: Path):
@@ -355,3 +401,7 @@ def _safe_probe_tracks(path: Path):
         return probe_tracks(path)
     except Exception:
         return SourceTracks()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

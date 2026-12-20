@@ -38,7 +38,14 @@ Depth Pro 2's own install notes cover Linux and Apple silicon. On the RTX 5090 m
 
 ## Window and command line
 
-The window opens on an empty drop stage. Drop videos or folders anywhere on it, or use Add Videos or Folder. Folders are scanned recursively for MP4, MOV, MKV, AVI, WEBM, and M4V. The queue converts one clip at a time on a background thread, so the window stays responsive and more files can be dropped while a convert is running. Converted files are written to the `output` folder next to the app. Set `MONO2VR_OUTPUT_DIR` to choose another folder. The preview stage fits the whole frame, including both eyes of a full side-by-side picture. Depth Boost runs from 0.25× to 3.0× and starts at 1.0×, which is the 65 mm baseline. Quality is Fast (`VDA_S`), Balanced (`DP2_S`, the default), or Max (`DP2_H`). Preview 5s writes a five-second stereo preview of the selected clip and loads it into the stage. Convert Queue runs every clip that is still waiting, and the same button becomes Cancel while a job is running. Advanced Settings stays collapsed. Its summary line starts as `HEVC NVENC · 8-bit · 1080p cap · Full SBS · AI Inpaint`. Opening it shows the depth backend, stereo method, encoder, color depth, depth cap, layout, and the convergence controls. Full SBS, `hevc_nvenc`, 8-bit `yuv420p`, and `DP2_S` are still the defaults. Preview frame remains on the command line: it encodes about a second and saves a PNG of the first stereo frame.
+Drop videos or folders onto the window, or use the file picker. Mono2VR scans folders recursively and converts one queued clip at a time. By default, videos go to the app's `output` folder. Set `MONO2VR_OUTPUT_DIR` to choose a different location.
+
+Scrub to a scene and use the frame preview to inspect depth and stereo alignment. **Preview 5s** renders a sample from the selected position. Depth boost starts at 1.0× (65 mm baseline). The default export uses Full SBS, HEVC NVENC, 8-bit color and the Balanced depth model (`DP2_S`).
+
+- **Upscale to 4K · Lanczos** (`--upscale-4k`) is off by default. Smaller videos fit within 3840 × 2160 (2160 × 3840 for portrait) before stereo packing. The frame retains its aspect ratio up to even-pixel rounding. Sources already at or above the size limit skip upscaling. Upscaled filenames include `_4K`. Full SBS doubles the per-eye width, so a widescreen source can produce a 7680 × 2160 file.
+- **Frame rate** defaults to the source rate. Optional 60 fps motion interpolation (`--interpolate-60`) processes each eye separately. Check fast motion in a preview before converting a long clip.
+- **Borders** defaults to adaptive protection. Mono2VR also checks frame cadence after rendering and repairs problematic AVI timestamps in temporary storage.
+- Use `--preview-frame` on the command line to save the first stereo frame as a PNG.
 
 ```text
 python -m mono2vr

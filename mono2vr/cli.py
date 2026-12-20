@@ -195,6 +195,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--preview-frame", action="store_true", help="Encode a short preview and save a PNG of the first frame.")
     parser.add_argument("--start-time", default=None, help="Start at this offset. Seconds, or hh:mm:ss.")
     parser.add_argument("--gui", action="store_true", help="Open the window instead of converting.")
+    parser.add_argument("--protect-borders", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--upscale-4k", action="store_true", help="Lanczos upscale smaller sources to fit 4K before stereo packing")
+    parser.add_argument("--interpolate-60", action="store_true", help="Motion-compensated 60 fps export")
     return parser
 
 
@@ -253,6 +256,9 @@ def main(argv: list[str] | None = None) -> int:
         preview_seconds=args.preview_seconds,
         preview_frame=args.preview_frame,
         start_time=_as_timestamp(args.start_time) if args.start_time else None,
+        protect_borders=args.protect_borders,
+        upscale_4k=args.upscale_4k,
+        interpolate_60=args.interpolate_60,
         tensorrt=args.tensorrt,
         container=args.container,
         keep_subtitles=args.keep_subtitles,

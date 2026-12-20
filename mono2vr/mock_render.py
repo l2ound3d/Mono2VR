@@ -21,7 +21,7 @@ from mono2vr.disparity import (
     full_disparity,
     nearer_convergence_m,
 )
-from mono2vr.job import Job
+from mono2vr.job import Job, upscale_size
 from mono2vr.naming import make_output_name
 from mono2vr.paths import work_dir
 
@@ -65,19 +65,27 @@ def convert_mock(job: Job, video: Path, progress=None, stop_event=None) -> Path:
         passthrough_tracks=job.passthrough_tracks,
     )
     preview = job.preview_seconds is not None or job.preview_frame
-    output = Path(job.output_dir) / make_output_name(video.name, job.layout, preview=preview, ext=decision.ext)
-    output.parent.mkdir(parents=True, exist_ok=True)
     frames = _decode(video, job, stop_event)
     if not frames:
         raise RuntimeError(f"No frames decoded from {video}")
     height, width = frames[0].shape[:2]
+    original = width, height
+    if job.upscale_4k:
+        width, height = upscale_size(width, height)
+    name = video.name
+    if (width, height) != original:
+        name = video.stem + "_4K" + video.suffix
+        frames = (np.asarray(Image.fromarray(frame).resize((width, height), Image.Resampling.LANCZOS))
+                  for frame in frames)
+    output = Path(job.output_dir) / make_output_name(name, job.layout, preview=preview, ext=decision.ext)
+    output.parent.mkdir(parents=True, exist_ok=True)
     settings = BaselineSettings(
         baseline_m=job.baseline_m,
         strength=float(job.strength),
         convergence_m=None if job.convergence is None else float(job.convergence),
         max_disparity_fraction=job.max_disparity_fraction,
         fov_deg=job.fov_deg,
-        focal_px=job.focal_px if job.focal_px is not None else focal_px_from_fov(width, job.fov_deg),
+        focal_px=job.focal_px * width / original[0] if job.focal_px is not None else focal_px_from_fov(width, job.fov_deg),
         method=job.method,
         frame_height=height,
         frame_width=width,

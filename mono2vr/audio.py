@@ -428,8 +428,9 @@ def build_ffmpeg_mux_command(
         else:
             cmd.extend(["-map_chapters", "-1"])
 
-    if trim and start > 0.0:
-        cmd.extend(["-ss", "0"])
+    # Drop negative audio preroll only. Output -ss 0 also drops the negative-DTS HEVC keyframe.
+    if trim and start > 0 and decision.selected_audio:
+        cmd.extend(["-bsf:a", "noise=drop='lt(pts,0)'"])
     if trim and duration is not None:
         cmd.extend(["-t", f"{duration:.6f}"])
     if output_path.suffix.lower() in {".mp4", ".m4v", ".mov"}:

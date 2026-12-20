@@ -8,7 +8,9 @@ function invoke(command, args) {
   if (!tauriReady()) {
     return Promise.reject(new Error("The desktop bridge is not available."));
   }
-  return window.__TAURI_INTERNALS__.invoke(command, args || {});
+  return window.__TAURI_INTERNALS__.invoke(command, args || {}).catch((err) => {
+    throw err instanceof Error ? err : new Error(String(err));
+  });
 }
 
 function listen(event, handler) {
@@ -20,9 +22,7 @@ function listen(event, handler) {
     .invoke("plugin:event|listen", {
       event,
       target: { kind: "Any" },
-      handler: internals.transformCallback((payload) => {
-        handler({ payload });
-      }),
+      handler: internals.transformCallback(handler),
     })
     .then((id) => () => internals.invoke("plugin:event|unlisten", { event, eventId: id }));
 }
