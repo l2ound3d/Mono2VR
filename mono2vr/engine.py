@@ -195,10 +195,16 @@ def _convert_iw3(job: Job, files: list[Path], progress, stop_event) -> list[Path
                 render_target = cadence.interpolate(render_target, folder, job, stop_event)
                 if render_target is None:
                     break
-            _remux_audio(render_target, output, video, job, tracks=tracks, decision=decision,
-                         exact_start=start if exact_clip else None)
+            phase("Finalizing video and audio")
+            try:
+                _remux_audio(render_target, output, video, job, tracks=tracks, decision=decision,
+                             exact_start=start if exact_clip else None, stop_event=stop_event, phase=phase)
+            except InterruptedError:
+                if stop_event is not None and stop_event.is_set():
+                    break
+                raise
             phase("Checking frame cadence")
-            report = cadence.validate(output, stop_event)
+            report = cadence.validate(output, stop_event, progress=progress)
             if report is None:
                 break
             if report["irregular"] or report["possible_repeats"] >= max(3, report["frames"] * .01):
@@ -333,10 +339,12 @@ def _remux_audio(
     tracks=None,
     decision=None,
     exact_start=None,
+    stop_event=None,
+    phase=None,
 ) -> None:
     from mono2vr.audio import aligned_audio_span, encoded_origin_seconds, remux_with_source_audio, video_duration_seconds
 
-    scratch = work_dir() / f"{output.parent.name}-{output.stem}.mux{output.suffix}"
+    scratch = video_path.parent / f"tracks.mux{output.suffix}"
     audio_start = None
     audio_end = None
     partial = job.preview_seconds is not None or job.preview_frame or bool(job.start_time)
@@ -362,11 +370,18 @@ def _remux_audio(
             passthrough_tracks=job.passthrough_tracks,
             decision=decision,
             tracks=tracks,
+            stop_event=stop_event,
+            phase=phase,
         )
     except Exception as exc:
-        if scratch.exists():
-            scratch.unlink()
+        if isinstance(exc, InterruptedError) and stop_event is not None and stop_event.is_set():
+            raise
         if video_path != output:
+            # Keep the finished render outside the job's disposable folder.
+            if video_path.is_file() and video_path.parent.parent == work_dir():
+                saved = work_dir() / f"{video_path.parent.name}-render{video_path.suffix}"
+                video_path.rename(saved)
+                raise RuntimeError(f"Finalization failed. Render saved at {saved}. {exc}") from exc
             raise
         logger.warning("Could not copy the source tracks (%s). The file keeps what iw3 wrote.", exc)
         return

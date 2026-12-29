@@ -150,6 +150,7 @@ class Bridge:
         started = time.monotonic()
         render_started: float | None = None
         render_base_done: int = 0
+        last_stage = None
         try:
             job = job_from_message(message, preview=preview)
             # The encoder loads its own model. Drop the draft model before allocating it.
@@ -165,14 +166,17 @@ class Bridge:
             convert = self._convert or _engine_convert
 
             def on_progress(done: int, total: int | None, stage: str) -> None:
-                nonlocal render_started, render_base_done
+                nonlocal render_started, render_base_done, last_stage
                 now = time.monotonic()
                 elapsed = max(now - started, 1e-6)
                 rate = 0.0
+                if stage != last_stage:
+                    render_started = None
+                    last_stage = stage
                 if done > 0:
                     if render_started is None:
                         render_started = now
-                        render_base_done = 0
+                        render_base_done = done
                         # First tick after any compile pause: use total elapsed only if short,
                         # otherwise wait for subsequent frames to establish true render fps.
                         if elapsed < 15.0:
@@ -183,9 +187,10 @@ class Bridge:
                 percent = None
                 eta = None
                 if total:
-                    percent = round(100.0 * done / total, 2)
-                    if rate > 0:
-                        eta = max(0.0, (total - done) / rate)
+                    # Only the final result signals completion of the whole job.
+                    percent = min(99.0, round(100.0 * done / total, 2))
+                    if rate > 0 and total > done:
+                        eta = max(1.0, (total - done) / rate)
                 self._emit(
                     {
                         "id": ident,

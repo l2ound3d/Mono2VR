@@ -7,6 +7,7 @@ from uuid import uuid4
 import re
 import shutil
 import subprocess
+import time
 from itertools import islice
 from pathlib import Path
 
@@ -103,11 +104,12 @@ def interpolate(source, folder, job, stop=None):
     return dest if ok else None
 
 
-def validate(path, stop=None):
+def validate(path, stop=None, progress=None):
     """Measure timing and isolated near-holds surrounded by motion, excluding static shots."""
     previous = None
     previous_pts = None
     count = irregular = holds = 0
+    next_update = 0.0
     a = b = None
     with av.open(str(path)) as c:
         s = c.streams.video[0]
@@ -123,6 +125,9 @@ def validate(path, stop=None):
                 irregular += int(abs((f.pts - previous_pts) * float(s.time_base) * rate - 1) > 0.15)
             previous_pts = f.pts
             count += 1
+            if progress and time.monotonic() >= next_update:
+                progress(count, s.frames or None, "Checking frame cadence")
+                next_update = time.monotonic() + 1
             y = f.planes[0]
             deep = f.format.components[0].bits > 8
             plane = np.frombuffer(y, dtype=np.uint16 if deep else np.uint8).reshape(y.height, -1)[:, :y.width]

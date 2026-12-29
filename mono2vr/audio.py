@@ -15,6 +15,9 @@ import json
 import logging
 import shutil
 import subprocess
+import threading
+import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -374,7 +377,8 @@ def build_ffmpeg_mux_command(
     if audio_end is not None:
         duration = max(0.05, float(audio_end) - start)
 
-    cmd: list[str] = [ffmpeg_exe, "-hide_banner", "-loglevel", "error", "-y"]
+    cmd = [ffmpeg_exe, "-nostdin", "-hide_banner", "-loglevel", "error", "-nostats",
+           "-progress", "pipe:1", "-y"]
     cmd.extend(["-i", str(video_path)])
 
     need_source = bool(decision.selected_audio or decision.selected_subtitles) or (
@@ -517,6 +521,8 @@ def remux_with_source_audio(
     passthrough_tracks: str = "all",
     decision: ContainerDecision | None = None,
     tracks: SourceTracks | None = None,
+    stop_event=None,
+    phase=None,
 ) -> str:
     """Copy video packets from ``video_path`` and audio/subtitle/chapter tracks from ``audio_source``.
 
@@ -574,7 +580,7 @@ def remux_with_source_audio(
                     audio_start=audio_start,
                     audio_end=audio_end,
                 )
-                _run_ffmpeg(cmd)
+                _run_ffmpeg(cmd, stop_event, phase)
                 output_path.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(scratch), str(output_path))
                 return "stripped"
@@ -590,7 +596,7 @@ def remux_with_source_audio(
                     passthrough_tracks="none",
                     keep_subtitles=False,
                 )
-                _run_ffmpeg(cmd)
+                _run_ffmpeg(cmd, stop_event, phase)
                 output_path.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(scratch), str(output_path))
             else:
@@ -612,7 +618,7 @@ def remux_with_source_audio(
             audio_start=audio_start,
             audio_end=audio_end,
         )
-        _run_ffmpeg(cmd)
+        _run_ffmpeg(cmd, stop_event, phase)
         output_path.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(scratch), str(output_path))
         return "copied"
@@ -628,18 +634,68 @@ def remux_with_source_audio(
     )
 
 
-def _run_ffmpeg(cmd: list[str]) -> None:
-    completed = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-    if completed.returncode != 0:
-        detail = completed.stderr.strip() or completed.stdout.strip() or f"exit code {completed.returncode}"
-        raise RuntimeError(f"ffmpeg mux failed: {detail}")
+_MUX_IDLE_SECONDS = 120
+
+
+def _mux_once(cmd: list[str], stop_event) -> None:
+    # The desktop bridge is itself reading commands from a pipe. Never let
+    # FFmpeg poll or read that pipe, even during shutdown.
+    errors = deque(maxlen=8)
+    last_progress = time.monotonic()
+    with subprocess.Popen(
+        cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, encoding="utf-8", errors="replace",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    ) as proc:
+        def drain():
+            nonlocal last_progress
+            previous = {}
+            for line in proc.stdout:
+                key, sep, value = line.strip().partition("=")
+                if key in {"out_time_us", "total_size", "frame"} and previous.get(key) != value:
+                    previous[key] = value
+                    last_progress = time.monotonic()
+                elif not sep or not key.isidentifier():
+                    errors.append(line.strip())
+
+        reader = threading.Thread(target=drain, daemon=True)
+        reader.start()
+        try:
+            while proc.poll() is None:
+                if stop_event is not None and stop_event.is_set():
+                    raise InterruptedError("Canceled during finalization")
+                if time.monotonic() - last_progress >= _MUX_IDLE_SECONDS:
+                    raise TimeoutError("FFmpeg stopped advancing while finalizing the video")
+                try:
+                    proc.wait(timeout=0.3)
+                except subprocess.TimeoutExpired:
+                    pass
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            reader.join()
+        if proc.returncode:
+            detail = " ".join(errors).strip() or f"exit code {proc.returncode}"
+            raise RuntimeError(f"ffmpeg mux failed: {detail}")
+
+
+def _run_ffmpeg(cmd: list[str], stop_event=None, phase=None) -> None:
+    try:
+        _mux_once(cmd, stop_event)
+    except TimeoutError:
+        if stop_event is not None and stop_event.is_set():
+            raise InterruptedError("Canceled during finalization")
+        retry = cmd.copy()
+        # The MP4 faststart pass rewrites the entire file without reporting
+        # frame progress. Omit that optional pass on the single retry.
+        if "-movflags" in retry:
+            i = retry.index("-movflags")
+            del retry[i:i + 2]
+        logger.warning("FFmpeg stalled. Retrying finalization without rendering again.")
+        if phase:
+            phase("Retrying finalization")
+        _mux_once(retry, stop_event)
 
 
 def _remux_pyav_fallback(

@@ -160,12 +160,24 @@ function headline() {
   return "· " + parts.join(" · ");
 }
 
+function progressLabel(item) {
+  const stage = item.stage || "";
+  if (/compil/i.test(stage) && (!item.done || item.progress == null)) return "Compiling TRT";
+  if (/^Retrying/.test(stage)) return "Retrying";
+  if (/^Finalizing/.test(stage)) return "Finalizing";
+  if (/^(Checking|Cadence)/.test(stage)) return "Checking timing";
+  if (/^Interpolating/.test(stage)) return "Interpolating";
+  if (/^(Preparing|Repairing)/.test(stage)) return "Preparing";
+  if (/Scene Boundary Detection/.test(stage)) return "Finding scenes";
+  if (item.total && item.done >= item.total) return "Finishing frames";
+  return item.status === "converting" ? "Converting" : "Previewing";
+}
+
 function detail(item) {
   const label = resolutionLabel(item.width, item.height) || "Video";
   const target = label + " → " + (LAYOUT_LABEL[state.layout] || state.layout) + " " + (CODEC_SHORT[state.codec] || "");
   if (item.busy || item.status === "converting") {
-    const compiling = item.stage && /compil/i.test(item.stage) && (!item.done || item.progress == null);
-    if (compiling) {
+    if (item.stage && item.progress == null) {
       const parts = [item.stage];
       if (item.elapsed != null) parts.push(clock(item.elapsed) + " elapsed");
       return parts.join(" · ");
@@ -176,8 +188,8 @@ function detail(item) {
     }
     if (item.rate) extras.push(Number(item.rate).toFixed(1) + " fps");
     if (item.elapsed != null) extras.push(clock(item.elapsed) + " elapsed");
-    if (item.eta != null) extras.push(clock(item.eta) + " left");
-    return [target.trim(), ...extras].join(" · ");
+    if (item.eta >= 1) extras.push(clock(item.eta) + " left in step");
+    return extras.join(" · ") || target.trim();
   }
   if (item.cadence && item.status !== "error") return item.cadence;
   const base = item.tracksSummary ? target.trim() + " · " + item.tracksSummary : target.trim();
@@ -281,20 +293,10 @@ function updateProgress(item) {
   bar.classList.toggle("indeterminate", progress == null);
   bar.firstElementChild.style.width = progress == null ? "" : progress + "%";
   row.querySelector(".pct").textContent = progress == null ? "" : Math.round(progress) + "%";
-  const compiling = item.stage && /compil/i.test(item.stage) && (!item.done || progress == null);
-  row.querySelector(".st").textContent = compiling ? "Compiling TRT" : item.status === "converting" ? "Converting" : "Previewing";
-  if (/^(Repairing|Checking|Interpolating|Preparing|Cadence)/.test(item.stage || "")) {
-    row.querySelector(".m").textContent = item.stage;
-    row.title = item.stage;
-    return;
-  }
-  const stats = [
-    item.rate ? Number(item.rate).toFixed(1) + " fps" : "",
-    item.elapsed != null ? clock(item.elapsed) + " elapsed" : "",
-    item.eta != null ? clock(item.eta) + " left" : "",
-  ].filter(Boolean);
-  row.querySelector(".m").textContent = compiling ? detail(item) : stats.join(" · ") || detail(item);
-  row.title = item.name + " · " + detail(item);
+  const label = progressLabel(item);
+  row.querySelector(".st").textContent = label;
+  row.querySelector(".m").textContent = detail(item);
+  row.title = item.name + " · " + label + " · " + detail(item);
 }
 
 function renderQueue() {
@@ -394,9 +396,7 @@ function statusNode(item) {
     spin.className = "spin";
     wrap.appendChild(spin);
     label.className = "st blue";
-    label.textContent = item.stage && /compil/i.test(item.stage) && (!item.done || item.progress == null)
-      ? "Compiling TRT"
-      : item.status === "converting" ? "Converting" : "Previewing";
+    label.textContent = progressLabel(item);
   } else if (item.status === "done") {
     const check = document.createElement("div");
     check.className = "gcheck";

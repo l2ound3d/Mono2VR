@@ -175,6 +175,7 @@ def test_build_ffmpeg_mux_command_variants():
         decision,
         tracks=tracks,
     )
+    assert "-nostdin" in cmd
     assert "-map" in cmd
     assert "0:v:0" in cmd
     assert "1:a?" in cmd

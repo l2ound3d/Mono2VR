@@ -181,8 +181,11 @@ async fn bridge_call(app: AppHandle, request: Value) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<Shared>();
         let timeout = match request["cmd"].as_str() {
-            Some("scan" | "probe" | "defaults") => Duration::from_secs(60),
-            _ => Duration::from_secs(60 * 60 * 12),
+            // A movie can take more than 12 hours. On bridge exit the
+            // stdout reader resolves all pending requests with an error.
+            Some("convert") => None,
+            Some("scan" | "probe" | "defaults") => Some(Duration::from_secs(60)),
+            _ => Some(Duration::from_secs(60 * 60 * 12)),
         };
         let (id, receiver, pending) = {
             let guard = state.client.lock().map_err(|err| err.to_string())?;
@@ -190,7 +193,11 @@ async fn bridge_call(app: AppHandle, request: Value) -> Result<Value, String> {
             let (id, receiver) = client.begin(request)?;
             (id, receiver, Arc::clone(&client.pending))
         };
-        receiver.recv_timeout(timeout).map_err(|_| {
+        let reply = match timeout {
+            Some(limit) => receiver.recv_timeout(limit).ok(),
+            None => receiver.recv().ok(),
+        };
+        reply.ok_or_else(|| {
             if let Ok(mut requests) = pending.lock() {
                 requests.remove(&id);
             }
